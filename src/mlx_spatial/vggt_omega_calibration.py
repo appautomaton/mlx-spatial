@@ -1,4 +1,4 @@
-"""Zero-SSD in-RAM KLD and 3D geometry calibration for VGGT-Omega INT8 quantization."""
+"""Zero-SSD in-RAM KLD and 3D geometry calibration for VGGT-Omega mixed-precision / INT8."""
 
 from __future__ import annotations
 
@@ -21,19 +21,23 @@ from .vggt_omega_quant import resolve_vggt_omega_precision
 
 VGGT_OMEGA_DEFAULT_PROBE_LAYERS = (
     "patch.0",
+    "patch.1",
     "patch.23",
     "frame.0",
     "frame.11",
     "frame.23",
     "inter.0",
+    "inter.2",
     "inter.11",
     "inter.23",
+    "camera.0",
+    "camera.3",
 )
 
 
 @dataclass(frozen=True)
 class VggtOmegaCalibrationEntry:
-    """KLD, 3D geometry parity, latency, and peak-memory report for one precision candidate."""
+    """KLD, 3D geometry parity, latency, and unified-memory report for one precision candidate."""
 
     precision: str
     group_size: int
@@ -42,7 +46,10 @@ class VggtOmegaCalibrationEntry:
     attn_kld_max: float
     attn_kld_by_layer: dict[str, float]
     token_cosine_sim: float
+    prefix_token_cosine_sim: float
+    patch_token_cosine_sim: float
     conf_spatial_kld: float
+    conf_mask_iou: float
     rot_error_deg_mean: float
     rot_error_deg_max: float
     trans_l2_error_mean: float
@@ -54,23 +61,32 @@ class VggtOmegaCalibrationEntry:
     depth_delta_1_05: float
     depth_delta_1_25: float
     world_point_rmse: float
+    world_point_nrmse: float
     normal_cosine_sim: float
     load_s: float
     aggregator_s: float
     heads_s: float
     total_s: float
     peak_mlx_bytes: int | None
+    peak_mlx_cache_bytes: int | None = None
+    exempt_prefixes: tuple[str, ...] = ()
+    fp32_prefixes: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return {
             "precision": self.precision,
             "group_size": self.group_size,
             "quantized_tensor_count": self.quantized_tensor_count,
+            "exempt_prefixes": list(self.exempt_prefixes),
+            "fp32_prefixes": list(self.fp32_prefixes),
             "attn_kld_mean": self.attn_kld_mean,
             "attn_kld_max": self.attn_kld_max,
             "attn_kld_by_layer": dict(self.attn_kld_by_layer),
             "token_cosine_sim": self.token_cosine_sim,
+            "prefix_token_cosine_sim": self.prefix_token_cosine_sim,
+            "patch_token_cosine_sim": self.patch_token_cosine_sim,
             "conf_spatial_kld": self.conf_spatial_kld,
+            "conf_mask_iou": self.conf_mask_iou,
             "rot_error_deg_mean": self.rot_error_deg_mean,
             "rot_error_deg_max": self.rot_error_deg_max,
             "trans_l2_error_mean": self.trans_l2_error_mean,
@@ -82,12 +98,14 @@ class VggtOmegaCalibrationEntry:
             "depth_delta_1_05": self.depth_delta_1_05,
             "depth_delta_1_25": self.depth_delta_1_25,
             "world_point_rmse": self.world_point_rmse,
+            "world_point_nrmse": self.world_point_nrmse,
             "normal_cosine_sim": self.normal_cosine_sim,
             "load_s": self.load_s,
             "aggregator_s": self.aggregator_s,
             "heads_s": self.heads_s,
             "total_s": self.total_s,
             "peak_mlx_bytes": self.peak_mlx_bytes,
+            "peak_mlx_cache_bytes": self.peak_mlx_cache_bytes,
         }
 
 
@@ -101,10 +119,12 @@ class VggtOmegaCalibrationReport:
     reference_timings_s: dict[str, float]
     reference_peak_mlx_bytes: int | None
     entries: tuple[VggtOmegaCalibrationEntry, ...]
+    staged_unload: bool = True
 
     def as_dict(self) -> dict[str, object]:
         return {
             "reference_precision": self.reference_precision,
+            "staged_unload": self.staged_unload,
             "frame_count": self.frame_count,
             "processed_size_hw": list(self.processed_size_hw),
             "reference_timings_s": dict(self.reference_timings_s),
@@ -174,11 +194,27 @@ def compute_surface_normal_cosine_similarity(
     return float(np.mean(dots))
 
 
+def _mean_per_token_cosine(a: np.ndarray, b: np.ndarray) -> float:
+    a_f = a.astype(np.float64).reshape(-1, a.shape[-1])
+    b_f = b.astype(np.float64).reshape(-1, b.shape[-1])
+    if a_f.size == 0:
+        return 1.0
+    num = np.sum(a_f * b_f, axis=-1)
+    denom = np.linalg.norm(a_f, axis=-1) * np.linalg.norm(b_f, axis=-1)
+    valid = np.isfinite(num) & np.isfinite(denom) & (denom > 0.0)
+    if not np.any(valid):
+        return 0.0
+    return float(np.mean(np.where(valid, np.clip(num / np.maximum(denom, 1e-12), -1.0, 1.0), 0.0)))
+
+
 def compare_vggt_omega_predictions(
     ref: VggtOmegaPredictions,
     cand: VggtOmegaPredictions,
     *,
     cand_trace: VggtOmegaTrace,
+    group_size_override: int | None = None,
+    exempt_prefixes_override: tuple[str, ...] | None = None,
+    fp32_prefixes_override: tuple[str, ...] | None = None,
 ) -> VggtOmegaCalibrationEntry:
     """Compute KLD and 3D geometry parity metrics between a reference and candidate run."""
 
@@ -197,15 +233,33 @@ def compare_vggt_omega_predictions(
     )
 
     token_cos = 1.0
+    prefix_token_cos = 1.0
+    patch_token_cos = 1.0
+    patch_token_start = int(cand_trace.model_config.get("patch_token_start", 17))
     if ref.final_cached_tokens is not None and cand.final_cached_tokens is not None:
         a = ref.final_cached_tokens.astype(np.float64).reshape(-1)
         b = cand.final_cached_tokens.astype(np.float64).reshape(-1)
         denom = float(np.linalg.norm(a) * np.linalg.norm(b))
         token_cos = float(np.dot(a, b) / denom) if denom > 0.0 else 0.0
+        n_tok = ref.final_cached_tokens.shape[2]
+        split = min(patch_token_start, n_tok)
+        prefix_token_cos = _mean_per_token_cosine(
+            ref.final_cached_tokens[:, :, :split, :],
+            cand.final_cached_tokens[:, :, :split, :],
+        )
+        if split < n_tok:
+            patch_token_cos = _mean_per_token_cosine(
+                ref.final_cached_tokens[:, :, split:, :],
+                cand.final_cached_tokens[:, :, split:, :],
+            )
+    elif ref.camera_and_register_tokens is not None and cand.camera_and_register_tokens is not None:
+        prefix_token_cos = _mean_per_token_cosine(
+            ref.camera_and_register_tokens, cand.camera_and_register_tokens
+        )
 
     valid = ref.valid_masks & np.isfinite(ref.depth[..., 0]) & (ref.depth[..., 0] > 0.0)
 
-    # Spatial KLD over normalized per-frame confidence distributions
+    # Spatial KLD + top-80% confidence-mask IoU over valid pixels
     conf_klds: list[float] = []
     for frame_idx in range(ref.depth_conf.shape[0]):
         fmask = valid[frame_idx]
@@ -219,6 +273,18 @@ def compare_vggt_omega_predictions(
                     compute_kl_divergence(np.maximum(p_r, 1e-8), np.maximum(p_c, 1e-8))
                 )
     conf_spatial_kld = float(np.mean(conf_klds)) if conf_klds else 0.0
+
+    conf_mask_iou = 1.0
+    if np.any(valid):
+        c_ref_v = ref.depth_conf[valid].astype(np.float64)
+        c_cand_v = cand.depth_conf[valid].astype(np.float64)
+        if not np.all(np.isfinite(c_cand_v)):
+            conf_mask_iou = 0.0
+        else:
+            ref_top = c_ref_v >= float(np.percentile(c_ref_v, 20.0))
+            cand_top = c_cand_v >= float(np.percentile(c_cand_v, 20.0))
+            union = int(np.sum(ref_top | cand_top))
+            conf_mask_iou = float(np.sum(ref_top & cand_top) / union) if union > 0 else 1.0
 
     rot_errs = rotation_geodesic_error_deg(cand.extrinsics[:, :3, :3], ref.extrinsics[:, :3, :3])
     trans_errs = np.linalg.norm(
@@ -245,12 +311,15 @@ def compare_vggt_omega_predictions(
 
         wp_diff = cand.world_points[valid].astype(np.float64) - ref.world_points[valid].astype(np.float64)
         world_point_rmse = float(np.sqrt(np.mean(np.sum(wp_diff * wp_diff, axis=-1))))
+        median_depth = max(float(np.median(d_ref)), 1e-6)
+        world_point_nrmse = world_point_rmse / median_depth
     else:
         depth_abs_rel = 0.0
         depth_rmse = 0.0
         depth_delta_1_05 = 1.0
         depth_delta_1_25 = 1.0
         world_point_rmse = 0.0
+        world_point_nrmse = 0.0
 
     normal_cos = compute_surface_normal_cosine_similarity(
         ref.world_points, cand.world_points, valid
@@ -261,17 +330,21 @@ def compare_vggt_omega_predictions(
     aggregator_s = float(timings.get("aggregator", 0.0))
     heads_s = float(timings.get("camera_head", 0.0) + timings.get("dense_head", 0.0))
     total_s = float(timings.get("total", 0.0))
-    peak_bytes = _peak_mlx_bytes(cand_trace.memory_snapshots)
+    peak_bytes = _peak_mlx_counter(cand_trace.memory_snapshots, "peak_bytes")
+    peak_cache_bytes = _peak_mlx_counter(cand_trace.memory_snapshots, "cache_bytes")
 
     return VggtOmegaCalibrationEntry(
         precision=cand_trace.precision,
-        group_size=cand_trace.group_size,
+        group_size=cand_trace.group_size if group_size_override is None else int(group_size_override),
         quantized_tensor_count=cand_trace.quantized_tensor_count,
         attn_kld_mean=attn_kld_mean,
         attn_kld_max=attn_kld_max,
         attn_kld_by_layer=attn_kld_by_layer,
         token_cosine_sim=token_cos,
+        prefix_token_cosine_sim=prefix_token_cos,
+        patch_token_cosine_sim=patch_token_cos,
         conf_spatial_kld=conf_spatial_kld,
+        conf_mask_iou=conf_mask_iou,
         rot_error_deg_mean=float(np.mean(rot_errs)),
         rot_error_deg_max=float(np.max(rot_errs)),
         trans_l2_error_mean=float(np.mean(trans_errs)),
@@ -283,12 +356,24 @@ def compare_vggt_omega_predictions(
         depth_delta_1_05=depth_delta_1_05,
         depth_delta_1_25=depth_delta_1_25,
         world_point_rmse=world_point_rmse,
+        world_point_nrmse=world_point_nrmse,
         normal_cosine_sim=normal_cos,
         load_s=load_s,
         aggregator_s=aggregator_s,
         heads_s=heads_s,
         total_s=total_s,
         peak_mlx_bytes=peak_bytes,
+        peak_mlx_cache_bytes=peak_cache_bytes,
+        exempt_prefixes=(
+            cand_trace.exempt_prefixes
+            if exempt_prefixes_override is None
+            else exempt_prefixes_override
+        ),
+        fp32_prefixes=(
+            cand_trace.fp32_prefixes
+            if fp32_prefixes_override is None
+            else fp32_prefixes_override
+        ),
     )
 
 
@@ -305,10 +390,14 @@ def calibrate_vggt_omega_quantization(
         ("int8-trunk", 64),
     ),
     exempt_prefixes: Sequence[str] = (),
+    fp32_prefixes: Sequence[str] = (),
+    staged_unload: bool = True,
     image_resolution: int = VGGT_OMEGA_DEFAULT_IMAGE_RESOLUTION,
     mode: str = "balanced",
     stride: int = 1,
     max_frames: int | None = 4,
+    exif_transpose: bool = True,
+    frame_batch_size: int | None = 16,
     frames_chunk_size: int = 8,
     pixel_center_offset: float = 0.5,
     probe_layers: Sequence[str] | None = None,
@@ -327,17 +416,17 @@ def calibrate_vggt_omega_quantization(
                 precision_name,
                 group_size=int(group_size),
                 exempt_prefixes=exempt_prefixes,
+                fp32_prefixes=fp32_prefixes,
             ),
         )
         for precision_name, group_size in candidates
     ]
 
-    # Inspect once to determine valid probe layers (supports both 24-layer 1B and miniature tests).
     with VggtOmegaInferencePipeline(
         source,
         precision=ref_spec.name,
         group_size=ref_spec.group_size,
-        staged_unload=True,
+        staged_unload=staged_unload,
     ) as ref_pipe:
         insp = ref_pipe.inspect()
         if not insp.ready or insp.config is None:
@@ -355,16 +444,22 @@ def calibrate_vggt_omega_quantization(
                 patch_size=config.patch_size,
                 stride=stride,
                 max_frames=max_frames,
+                exif_transpose=exif_transpose,
             )
 
         resolved_probes = (
             tuple(probe_layers)
             if probe_layers is not None
-            else _default_probe_layers_for_config(config.patch_embed_depth, config.aggregator_depth)
+            else _default_probe_layers_for_config(
+                config.patch_embed_depth,
+                config.aggregator_depth,
+                config.camera_trunk_depth,
+            )
         )
 
         ref_res = ref_pipe.reconstruct(
             preprocessed,
+            frame_batch_size=frame_batch_size,
             frames_chunk_size=frames_chunk_size,
             pixel_center_offset=pixel_center_offset,
             output_dir=None,
@@ -384,12 +479,25 @@ def calibrate_vggt_omega_quantization(
     for precision_name, group_size, cand_spec in validated_candidates:
         same_effective_config = (
             precision_name == ref_spec.name
-            and not exempt_prefixes
-            and (not ref_spec.uses_int8 or cand_spec.group_size == ref_spec.group_size)
+            and (precision_name == "fp32" or cand_spec.fp32_prefixes == ref_spec.fp32_prefixes)
+            and (
+                not ref_spec.uses_int8
+                or (
+                    cand_spec.group_size == ref_spec.group_size
+                    and cand_spec.exempt_prefixes == ref_spec.exempt_prefixes
+                )
+            )
         )
         if same_effective_config:
             entries.append(
-                compare_vggt_omega_predictions(ref_preds, ref_preds, cand_trace=ref_trace)
+                compare_vggt_omega_predictions(
+                    ref_preds,
+                    ref_preds,
+                    cand_trace=ref_trace,
+                    group_size_override=group_size,
+                    exempt_prefixes_override=cand_spec.exempt_prefixes,
+                    fp32_prefixes_override=cand_spec.fp32_prefixes,
+                )
             )
             continue
         with VggtOmegaInferencePipeline(
@@ -397,10 +505,12 @@ def calibrate_vggt_omega_quantization(
             precision=precision_name,
             group_size=group_size,
             exempt_prefixes=exempt_prefixes,
-            staged_unload=True,
+            fp32_prefixes=fp32_prefixes,
+            staged_unload=staged_unload,
         ) as cand_pipe:
             cand_res = cand_pipe.reconstruct(
                 preprocessed,
+                frame_batch_size=frame_batch_size,
                 frames_chunk_size=frames_chunk_size,
                 pixel_center_offset=pixel_center_offset,
                 output_dir=None,
@@ -420,6 +530,7 @@ def calibrate_vggt_omega_quantization(
                     ref_preds, cand_res.predictions, cand_trace=cand_res.trace
                 )
             )
+            del cand_res
         clear_mlx_cache()
 
     return VggtOmegaCalibrationReport(
@@ -427,37 +538,50 @@ def calibrate_vggt_omega_quantization(
         frame_count=preprocessed.frame_count,
         processed_size_hw=preprocessed.processed_size,
         reference_timings_s=dict(ref_trace.stage_timings_s),
-        reference_peak_mlx_bytes=_peak_mlx_bytes(ref_trace.memory_snapshots),
+        reference_peak_mlx_bytes=_peak_mlx_counter(ref_trace.memory_snapshots, "peak_bytes"),
         entries=tuple(entries),
+        staged_unload=staged_unload,
     )
 
 
-def _default_probe_layers_for_config(patch_depth: int, agg_depth: int) -> tuple[str, ...]:
-    if patch_depth >= 24 and agg_depth >= 24:
+def _default_probe_layers_for_config(
+    patch_depth: int,
+    agg_depth: int,
+    camera_depth: int = 4,
+) -> tuple[str, ...]:
+    if patch_depth >= 24 and agg_depth >= 24 and camera_depth >= 4:
         return VGGT_OMEGA_DEFAULT_PROBE_LAYERS
     mid = max(0, agg_depth // 2 - 1)
     last_patch = max(0, patch_depth - 1)
     last_agg = max(0, agg_depth - 1)
     candidates = [
         "patch.0",
+        f"patch.{min(1, last_patch)}",
         f"patch.{last_patch}",
         "frame.0",
         f"frame.{mid}",
         f"frame.{last_agg}",
         "inter.0",
+        f"inter.{min(2, last_agg)}",
         f"inter.{mid}",
         f"inter.{last_agg}",
     ]
+    if camera_depth > 0:
+        candidates.append("camera.0")
+        candidates.append(f"camera.{camera_depth - 1}")
     return tuple(dict.fromkeys(candidates))
 
 
-def _peak_mlx_bytes(snapshots: Mapping[str, Mapping[str, int | None]]) -> int | None:
-    peaks = [
+def _peak_mlx_counter(
+    snapshots: Mapping[str, Mapping[str, int | None]],
+    key: str,
+) -> int | None:
+    vals = [
         int(val)
         for snap in snapshots.values()
-        if (val := snap.get("peak_bytes")) is not None
+        if (val := snap.get(key)) is not None
     ]
-    return max(peaks) if peaks else None
+    return max(vals) if vals else None
 
 
 __all__ = [

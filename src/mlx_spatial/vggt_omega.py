@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 import sys
-from collections.abc import Sequence
-from pathlib import Path
+
+import numpy as np
 
 from .vggt_omega_assets import (
+    VGGT_OMEGA_ACCESS_NOTE,
     VGGT_OMEGA_DEFAULT_ROOT,
+    VGGT_OMEGA_MODEL_URL,
     inspect_vggt_omega_checkpoint,
     validate_vggt_omega_assets,
     vggt_omega_download_command,
@@ -21,6 +24,12 @@ from .vggt_omega_preprocess import (
     VGGT_OMEGA_RESIZE_MODES,
 )
 from .vggt_omega_quant import VGGT_OMEGA_PRECISIONS, VGGT_OMEGA_VALID_GROUP_SIZES
+
+
+def _parse_csv_prefixes(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -52,17 +61,45 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rec.add_argument("inputs", nargs="+", help="Image file(s) or directory of images.")
     p_rec.add_argument("--root", default=VGGT_OMEGA_DEFAULT_ROOT)
-    p_rec.add_argument("--output-dir", default=None, help="Directory for cameras.json/scene.npz/points.ply.")
+    p_rec.add_argument(
+        "--output-dir", default=None, help="Directory for cameras.json/scene.npz/points.ply/trace.json."
+    )
     p_rec.add_argument("--precision", default="bf16", choices=VGGT_OMEGA_PRECISIONS)
     p_rec.add_argument("--group-size", type=int, default=64, choices=VGGT_OMEGA_VALID_GROUP_SIZES)
+    p_rec.add_argument(
+        "--exempt-prefixes",
+        default="",
+        help="Comma-separated tensor prefixes kept in bf16 instead of INT8.",
+    )
+    p_rec.add_argument(
+        "--fp32-prefixes",
+        default="",
+        help="Comma-separated tensor prefixes promoted to float32 for accuracy-critical layers.",
+    )
     p_rec.add_argument("--resolution", type=int, default=VGGT_OMEGA_DEFAULT_IMAGE_RESOLUTION)
     p_rec.add_argument("--mode", default="balanced", choices=VGGT_OMEGA_RESIZE_MODES)
     p_rec.add_argument("--stride", type=int, default=1)
     p_rec.add_argument("--max-frames", type=int, default=None)
+    p_rec.add_argument("--no-exif-transpose", action="store_true")
+    p_rec.add_argument(
+        "--frame-batch-size",
+        type=int,
+        default=16,
+        help="Frame tile size for stem and frame attention (pass 0 to disable tiling).",
+    )
     p_rec.add_argument("--frames-chunk-size", type=int, default=8)
     p_rec.add_argument("--pixel-center-offset", type=float, default=0.5)
     p_rec.add_argument("--conf-percentile", type=float, default=20.0)
-    p_rec.add_argument("--max-points", type=int, default=500_000)
+    p_rec.add_argument("--min-conf", type=float, default=None)
+    p_rec.add_argument("--max-depth", type=float, default=None)
+    p_rec.add_argument("--edge-rtol", type=float, default=0.03)
+    p_rec.add_argument("--no-edge-filter", action="store_true")
+    p_rec.add_argument(
+        "--max-points",
+        type=int,
+        default=500_000,
+        help="Maximum PLY vertices (pass 0 for unlimited).",
+    )
     p_rec.add_argument("--staged-unload", action="store_true")
     p_rec.add_argument("--no-npz", action="store_true")
     p_rec.add_argument("--no-ply", action="store_true")
@@ -81,10 +118,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated candidate precisions.",
     )
     p_cal.add_argument("--group-size", type=int, default=64, choices=VGGT_OMEGA_VALID_GROUP_SIZES)
+    p_cal.add_argument(
+        "--group-sizes",
+        default="",
+        help="Optional comma-separated group sizes (e.g. '64,128') to sweep for INT8 candidates.",
+    )
+    p_cal.add_argument("--exempt-prefixes", default="")
+    p_cal.add_argument("--fp32-prefixes", default="")
+    p_cal.add_argument(
+        "--resident",
+        action="store_true",
+        help="Keep modules resident (staged_unload=False) to measure session memory footprint.",
+    )
     p_cal.add_argument("--resolution", type=int, default=VGGT_OMEGA_DEFAULT_IMAGE_RESOLUTION)
     p_cal.add_argument("--mode", default="balanced", choices=VGGT_OMEGA_RESIZE_MODES)
     p_cal.add_argument("--stride", type=int, default=1)
     p_cal.add_argument("--max-frames", type=int, default=4)
+    p_cal.add_argument("--no-exif-transpose", action="store_true")
+    p_cal.add_argument(
+        "--frame-batch-size",
+        type=int,
+        default=16,
+        help="Frame tile size for stem and frame attention (pass 0 to disable tiling).",
+    )
     p_cal.add_argument("--frames-chunk-size", type=int, default=8)
     p_cal.add_argument("--pixel-center-offset", type=float, default=0.5)
     p_cal.add_argument("--json", action="store_true", dest="as_json")
@@ -107,6 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if val.missing:
             print(f"missing: {', '.join(val.missing)}")
             print(f"download: {vggt_omega_download_command(val.root)}")
+            print(f"note: {VGGT_OMEGA_ACCESS_NOTE} ({VGGT_OMEGA_MODEL_URL})")
             return 1
         return 0
 
@@ -122,6 +179,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "unexpected_keys": list(insp.unexpected_keys),
             "config": insp.config.as_dict() if insp.config else None,
             "blocker": insp.blocker.reason if insp.blocker else None,
+            "model_url": VGGT_OMEGA_MODEL_URL,
+            "access_note": VGGT_OMEGA_ACCESS_NOTE,
         }
         if args.as_json:
             print(json.dumps(payload, indent=2))
@@ -137,11 +196,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if insp.ready else 1
 
     if args.command == "reconstruct":
+        max_points = None if args.max_points == 0 else args.max_points
+        frame_batch_size = None if args.frame_batch_size == 0 else args.frame_batch_size
+        edge_rtol = None if args.no_edge_filter else args.edge_rtol
         try:
             with VggtOmegaInferencePipeline(
                 args.root,
                 precision=args.precision,
                 group_size=args.group_size,
+                exempt_prefixes=_parse_csv_prefixes(args.exempt_prefixes),
+                fp32_prefixes=_parse_csv_prefixes(args.fp32_prefixes),
                 staged_unload=args.staged_unload,
             ) as pipeline:
                 result = pipeline.reconstruct(
@@ -150,28 +214,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mode=args.mode,
                     stride=args.stride,
                     max_frames=args.max_frames,
+                    exif_transpose=not args.no_exif_transpose,
+                    frame_batch_size=frame_batch_size,
                     frames_chunk_size=args.frames_chunk_size,
                     pixel_center_offset=args.pixel_center_offset,
                     output_dir=args.output_dir,
                     export_npz=not args.no_npz,
                     export_ply=not args.no_ply,
                     conf_percentile=args.conf_percentile,
-                    max_points=args.max_points,
+                    min_conf=args.min_conf,
+                    max_depth=args.max_depth,
+                    edge_rtol=edge_rtol,
+                    max_points=max_points,
                 )
-        except (FileNotFoundError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
         if not result.ready or result.trace is None or result.predictions is None:
             reason = result.blocker.reason if result.blocker else "VGGT-Omega reconstruction failed"
             print(f"error: {reason}", file=sys.stderr)
             return 1
+
+        valid_mask = result.predictions.valid_masks
+        valid_depth = result.predictions.depth[..., 0][valid_mask]
+        valid_conf = result.predictions.depth_conf[valid_mask]
         summary = {
             "ready": True,
             "trace": result.trace.as_dict(),
             "artifacts": {key: str(val) for key, val in result.artifacts.items()},
-            "depth_min": float(result.predictions.depth.min()),
-            "depth_max": float(result.predictions.depth.max()),
-            "depth_conf_mean": float(result.predictions.depth_conf.mean()),
+            "depth_min": float(valid_depth.min()) if valid_depth.size else 0.0,
+            "depth_max": float(valid_depth.max()) if valid_depth.size else 0.0,
+            "depth_conf_mean": float(valid_conf.mean()) if valid_conf.size else 0.0,
         }
         if args.as_json:
             print(json.dumps(summary, indent=2))
@@ -187,7 +260,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "calibrate":
-        precisions = [item.strip() for item in args.precisions.split(",") if item.strip()]
+        precisions = list(
+            dict.fromkeys(item.strip() for item in args.precisions.split(",") if item.strip())
+        )
         if not precisions:
             parser.error("--precisions must specify at least one precision mode")
         invalid = [name for name in precisions if name not in VGGT_OMEGA_PRECISIONS]
@@ -195,7 +270,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(
                 f"invalid precision(s) {invalid!r}; expected values from {VGGT_OMEGA_PRECISIONS}"
             )
-        candidates = [(name, int(args.group_size)) for name in precisions]
+        if args.group_sizes:
+            try:
+                gs_list = list(
+                    dict.fromkeys(
+                        int(item.strip()) for item in args.group_sizes.split(",") if item.strip()
+                    )
+                )
+            except ValueError as error:
+                parser.error(f"invalid --group-sizes: {error}")
+            if not gs_list or any(gs not in VGGT_OMEGA_VALID_GROUP_SIZES for gs in gs_list):
+                parser.error(
+                    f"--group-sizes values must be in {VGGT_OMEGA_VALID_GROUP_SIZES}, got {gs_list!r}"
+                )
+        else:
+            gs_list = [int(args.group_size)]
+
+        candidates: list[tuple[str, int]] = []
+        for name in precisions:
+            if name.startswith("int8"):
+                for gs in gs_list:
+                    candidates.append((name, gs))
+            else:
+                candidates.append((name, 64))
+
+        frame_batch_size = None if args.frame_batch_size == 0 else args.frame_batch_size
         try:
             report = calibrate_vggt_omega_quantization(
                 args.inputs,
@@ -203,22 +302,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reference_precision=args.reference,
                 reference_group_size=int(args.group_size),
                 candidates=candidates,
+                exempt_prefixes=_parse_csv_prefixes(args.exempt_prefixes),
+                fp32_prefixes=_parse_csv_prefixes(args.fp32_prefixes),
+                staged_unload=not args.resident,
                 image_resolution=args.resolution,
                 mode=args.mode,
                 stride=args.stride,
                 max_frames=args.max_frames,
+                exif_transpose=not args.no_exif_transpose,
+                frame_batch_size=frame_batch_size,
                 frames_chunk_size=args.frames_chunk_size,
                 pixel_center_offset=args.pixel_center_offset,
             )
-        except (FileNotFoundError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
+
         if args.as_json:
             print(json.dumps(report.as_dict(), indent=2))
         else:
             print(
                 f"VGGT-Omega calibration reference={report.reference_precision} "
-                f"frames={report.frame_count} size={report.processed_size_hw[0]}x{report.processed_size_hw[1]}"
+                f"frames={report.frame_count} size={report.processed_size_hw[0]}x{report.processed_size_hw[1]} "
+                f"staged_unload={report.staged_unload}"
             )
             for entry in report.entries:
                 peak_gb = (
@@ -229,10 +335,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(
                     f"  {entry.precision} (gs={entry.group_size}): "
                     f"attn_kld={entry.attn_kld_mean:.6f} (max={entry.attn_kld_max:.6f}) "
-                    f"tok_cos={entry.token_cosine_sim:.6f} "
+                    f"pref/patch_cos={entry.prefix_token_cosine_sim:.5f}/{entry.patch_token_cosine_sim:.5f} "
+                    f"conf_iou={entry.conf_mask_iou:.4f} "
                     f"rot={entry.rot_error_deg_mean:.4f}deg "
                     f"abs_rel={entry.depth_abs_rel:.5f} "
-                    f"wp_rmse={entry.world_point_rmse:.5f} "
+                    f"wp_nrmse={entry.world_point_nrmse:.5f} "
                     f"norm_cos={entry.normal_cosine_sim:.5f} "
                     f"agg={entry.aggregator_s:.2f}s peak={peak_gb}"
                 )

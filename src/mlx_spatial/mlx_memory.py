@@ -17,20 +17,25 @@ class MlxMemorySnapshot:
 
     active_bytes: int | None
     peak_bytes: int | None
+    cache_bytes: int | None = None
 
-    def as_dict(self) -> dict[str, int | None]:
-        return {
+    def as_dict(self, *, include_cache: bool = False) -> dict[str, int | None]:
+        result: dict[str, int | None] = {
             "active_bytes": self.active_bytes,
             "peak_bytes": self.peak_bytes,
         }
+        if include_cache:
+            result["cache_bytes"] = self.cache_bytes
+        return result
 
 
 def mlx_memory_snapshot() -> MlxMemorySnapshot:
-    """Return MLX active/peak memory counters when the runtime exposes them."""
+    """Return MLX active/peak/cache memory counters when the runtime exposes them."""
 
     return MlxMemorySnapshot(
         active_bytes=_optional_memory_counter("get_active_memory"),
         peak_bytes=_optional_memory_counter("get_peak_memory"),
+        cache_bytes=_optional_memory_counter("get_cache_memory"),
     )
 
 

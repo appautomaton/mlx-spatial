@@ -10,6 +10,7 @@ Start with the page that matches the job:
 | Run Apple LiTo image-to-3DGS research inference | [lito.md](lito.md) |
 | Run MapAnything multi-view scene generation | [mapanything.md](mapanything.md) |
 | Inspect Pixal3D MLX implementation status | [pixal3d.md](pixal3d.md) |
+| Run VGGT-Omega multi-view camera, depth, and point-cloud reconstruction | [vggt-omega.md](vggt-omega.md) |
 | Use the integrated native/Metal GLB conversion layer | [spatialkit.md](spatialkit.md) |
 | Start from recommended runnable scripts | [scripts/README.md](../scripts/README.md) |
 | Understand module boundaries | [architecture.md](architecture.md) |
@@ -41,6 +42,7 @@ mlx-spatial-hyworld2 --help
 mlx-spatial-lito --help
 mlx-spatial-mapanything --help
 mlx-spatial-pixal3d --help
+mlx-spatial-vggt-omega --help
 ```
 
 From a cloned repo, use `uv run <command>` for the same CLIs.

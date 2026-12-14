@@ -226,7 +226,7 @@ Main modules:
 - `vggt_omega_aggregator.py`: streaming DINOv3 patch encoder and 24-layer alternating frame/inter-frame aggregator with register-only bypass.
 - `vggt_omega_heads.py`: streaming `CameraHead` and pure NHWC `float32` DPT `DenseHead`.
 - `vggt_omega_geometry.py`: quaternion/matrix conversion, 9D pose decoding, SE(3) inversion, depth unprojection, and confidence masking.
-- `vggt_omega_export.py`: `cameras.json`, `scene.npz`, and binary colored `.ply` point-cloud writers.
+- `vggt_omega_export.py`: `cameras.json`, `scene.npz`, `trace.json`, and binary colored `.ply` point-cloud writers.
 - `vggt_omega_inference.py`: staged pipeline orchestration, optional `staged_unload` memory release, trace snapshots, and artifact export.
 - `vggt_omega_calibration.py`: zero-SSD sequential in-RAM KLD and 3D geometry calibration across precision candidates.
 

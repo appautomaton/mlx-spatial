@@ -1,12 +1,14 @@
-"""Lightweight scene bundle (`.npz`), camera JSON, and binary `.ply` exporters for VGGT-Omega."""
+"""Lightweight scene bundle (`.npz`), camera/trace JSON, and binary `.ply` exporters for VGGT-Omega."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
-from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+
+from .vggt_omega_geometry import closed_form_inverse_se3
 
 
 def export_vggt_omega_cameras_json(
@@ -21,21 +23,39 @@ def export_vggt_omega_cameras_json(
     intrinsics: np.ndarray,
     precision: str,
     pixel_center_offset: float = 0.5,
+    crop_boxes_xyxy: Sequence[tuple[int, int, int, int]] = (),
+    pad_top_left_hw: Sequence[tuple[int, int]] = (),
 ) -> Path:
-    """Write predicted OpenCV camera extrinsics, intrinsics, and 9D pose encodings to JSON."""
+    """Write predicted OpenCV extrinsics (w2c + c2w), intrinsics, and crop/pad metadata to JSON."""
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    cam_to_world = closed_form_inverse_se3(extrinsics)
     frames = []
     for idx, img_path in enumerate(image_paths):
+        orig_h, orig_w = original_sizes[idx]
+        crop_box = (
+            list(crop_boxes_xyxy[idx])
+            if idx < len(crop_boxes_xyxy)
+            else [0, 0, int(orig_w), int(orig_h)]
+        )
+        res_h, res_w = int(resized_sizes[idx][0]), int(resized_sizes[idx][1])
+        pad_tl = (
+            list(pad_top_left_hw[idx])
+            if idx < len(pad_top_left_hw)
+            else [(int(processed_size[0]) - res_h) // 2, (int(processed_size[1]) - res_w) // 2]
+        )
         frames.append(
             {
                 "frame_index": idx,
                 "image_path": str(img_path),
-                "original_size_hw": list(original_sizes[idx]),
-                "resized_size_hw": list(resized_sizes[idx]),
+                "original_size_hw": [int(orig_h), int(orig_w)],
+                "crop_box_xyxy": [int(v) for v in crop_box],
+                "resized_size_hw": [int(resized_sizes[idx][0]), int(resized_sizes[idx][1])],
+                "pad_top_left_hw": [int(pad_tl[0]), int(pad_tl[1])],
                 "pose_enc": [float(v) for v in pose_enc[idx]],
                 "extrinsics_w2c_3x4": [[float(v) for v in row] for row in extrinsics[idx]],
+                "extrinsics_c2w_4x4": [[float(v) for v in row] for row in cam_to_world[idx]],
                 "intrinsics_3x3": [[float(v) for v in row] for row in intrinsics[idx]],
             }
         )
@@ -49,6 +69,18 @@ def export_vggt_omega_cameras_json(
         "frames": frames,
     }
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return out_path
+
+
+def export_vggt_omega_trace_json(
+    path: str | Path,
+    trace_payload: Mapping[str, object],
+) -> Path:
+    """Write VGGT-Omega run trace metadata to JSON."""
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(dict(trace_payload), indent=2) + "\n", encoding="utf-8")
     return out_path
 
 
@@ -92,7 +124,12 @@ def export_vggt_omega_point_cloud_ply(
     mask: np.ndarray,
     max_points: int | None = 500_000,
 ) -> tuple[Path, int]:
-    """Write a binary little-endian colored `.ply` point cloud without third-party mesh deps."""
+    """Write a binary little-endian colored `.ply` point cloud via index-first subsampling.
+
+    Subsamples flat indices *before* gathering coordinates and quantizing RGB so large
+    multi-view clouds avoid materializing millions of discarded points. Uses deterministic
+    stratified bin sampling to eliminate raster scanline Moire aliasing.
+    """
 
     pts = np.asarray(world_points, dtype=np.float32)
     rgb = np.asarray(colors_rgb_float, dtype=np.float32)
@@ -103,22 +140,23 @@ def export_vggt_omega_point_cloud_ply(
     if rgb.shape != pts.shape:
         raise ValueError(f"colors_rgb_float shape {rgb.shape} must match world_points {pts.shape}")
     if keep.shape != pts.shape[:3]:
-        raise ValueError(f"mask shape {keep.shape} must match world_points spatial shape {pts.shape[:3]}")
+        raise ValueError(
+            f"mask shape {keep.shape} must match world_points spatial shape {pts.shape[:3]}"
+        )
     if max_points is not None and max_points <= 0:
         raise ValueError(f"max_points must be positive when set, got {max_points}")
 
     finite_xyz = np.all(np.isfinite(pts), axis=-1)
-    selected_mask = keep & finite_xyz
-    selected_pts = pts[selected_mask]
-    safe_rgb = np.nan_to_num(rgb[selected_mask], nan=0.0, posinf=1.0, neginf=0.0)
-    selected_rgb = np.clip(np.rint(safe_rgb * 255.0), 0.0, 255.0).astype(np.uint8)
+    flat_idx = np.flatnonzero((keep & finite_xyz).reshape(-1))
+    count = int(flat_idx.size)
 
-    count = int(selected_pts.shape[0])
     if max_points is not None and count > max_points:
-        indices = np.linspace(0, count - 1, num=max_points, dtype=np.int64)
-        selected_pts = selected_pts[indices]
-        selected_rgb = selected_rgb[indices]
-        count = int(selected_pts.shape[0])
+        edges = (np.arange(max_points + 1, dtype=np.int64) * count) // max_points
+        lo = edges[:-1]
+        hi = edges[1:]
+        offsets = np.random.default_rng(0).integers(0, hi - lo)
+        flat_idx = flat_idx[lo + offsets]
+        count = int(flat_idx.size)
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -148,6 +186,10 @@ def export_vggt_omega_point_cloud_ply(
     )
     vertices = np.empty(count, dtype=vertex_dtype)
     if count > 0:
+        selected_pts = pts.reshape(-1, 3)[flat_idx]
+        selected_rgb_f = rgb.reshape(-1, 3)[flat_idx]
+        safe_rgb = np.nan_to_num(selected_rgb_f, nan=0.0, posinf=1.0, neginf=0.0)
+        selected_rgb = np.clip(np.rint(safe_rgb * 255.0), 0.0, 255.0).astype(np.uint8)
         vertices["x"] = selected_pts[:, 0]
         vertices["y"] = selected_pts[:, 1]
         vertices["z"] = selected_pts[:, 2]
@@ -158,7 +200,7 @@ def export_vggt_omega_point_cloud_ply(
     with out_path.open("wb") as handle:
         handle.write(header)
         if count > 0:
-            handle.write(vertices.tobytes())
+            handle.write(memoryview(vertices))
 
     return out_path, count
 
@@ -167,4 +209,5 @@ __all__ = [
     "export_vggt_omega_cameras_json",
     "export_vggt_omega_point_cloud_ply",
     "export_vggt_omega_scene_npz",
+    "export_vggt_omega_trace_json",
 ]

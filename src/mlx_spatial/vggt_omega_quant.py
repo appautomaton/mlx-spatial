@@ -1,4 +1,4 @@
-"""In-RAM runtime precision and M5 Max INT8 NAX linear quantization for VGGT-Omega."""
+"""In-RAM runtime mixed-precision and M5 Max INT8 NAX linear quantization for VGGT-Omega."""
 
 from __future__ import annotations
 
@@ -19,10 +19,11 @@ VGGT_OMEGA_VALID_GROUP_SIZES = (64, 128)
 
 @dataclass(frozen=True)
 class VggtOmegaPrecisionSpec:
-    """Resolved runtime dtype and in-RAM INT8 quantization policy."""
+    """Resolved runtime dtype, per-layer mixed-precision overrides, and INT8 policy."""
 
     name: str
     compute_dtype: mx.Dtype
+    camera_trunk_dtype: mx.Dtype
     residual_dtype: mx.Dtype
     cache_dtype: mx.Dtype
     quantize_aggregator: bool
@@ -31,13 +32,24 @@ class VggtOmegaPrecisionSpec:
     group_size: int
     bits: int = 8
     exempt_prefixes: tuple[str, ...] = ()
+    fp32_prefixes: tuple[str, ...] = ()
 
     @property
     def uses_int8(self) -> bool:
         return self.quantize_aggregator or self.quantize_camera_trunk
 
+    def should_keep_fp32_key(self, key: str) -> bool:
+        if any(key.startswith(prefix) for prefix in self.fp32_prefixes):
+            return True
+        if key.endswith(".bias"):
+            weight_key = f"{key[:-5]}.weight"
+            return any(weight_key.startswith(prefix) for prefix in self.fp32_prefixes)
+        return False
+
     def should_quantize_key(self, key: str) -> bool:
         if not key.endswith(".weight"):
+            return False
+        if self.should_keep_fp32_key(key):
             return False
         if any(key.startswith(prefix) for prefix in self.exempt_prefixes):
             return False
@@ -60,6 +72,11 @@ class VggtOmegaPrecisionSpec:
                 or key.endswith(".mlp.fc2.weight")
             )
         return False
+
+    def linear_weight_dtype(self, key: str, *, default_dtype: mx.Dtype) -> mx.Dtype:
+        if self.should_keep_fp32_key(key):
+            return mx.float32
+        return default_dtype
 
 
 @dataclass(frozen=True)
@@ -88,8 +105,9 @@ def resolve_vggt_omega_precision(
     *,
     group_size: int = 64,
     exempt_prefixes: Sequence[str] = (),
+    fp32_prefixes: Sequence[str] = (),
 ) -> VggtOmegaPrecisionSpec:
-    """Resolve a precision mode string into concrete compute and quantization settings."""
+    """Resolve a precision mode string into concrete compute and mixed-precision settings."""
 
     if precision not in VGGT_OMEGA_PRECISIONS:
         raise ValueError(f"precision must be one of {VGGT_OMEGA_PRECISIONS}, got {precision!r}")
@@ -98,11 +116,14 @@ def resolve_vggt_omega_precision(
             f"group_size must be one of {VGGT_OMEGA_VALID_GROUP_SIZES}, got {group_size}"
         )
 
-    exempt = tuple(str(prefix) for prefix in exempt_prefixes)
+    exempt = tuple(str(prefix) for prefix in exempt_prefixes if str(prefix))
+    fp32_only = tuple(str(prefix) for prefix in fp32_prefixes if str(prefix))
+
     if precision == "fp32":
         return VggtOmegaPrecisionSpec(
             name=precision,
             compute_dtype=mx.float32,
+            camera_trunk_dtype=mx.float32,
             residual_dtype=mx.float32,
             cache_dtype=mx.float32,
             quantize_aggregator=False,
@@ -110,11 +131,13 @@ def resolve_vggt_omega_precision(
             quant_scale_dtype=None,
             group_size=group_size,
             exempt_prefixes=exempt,
+            fp32_prefixes=fp32_only,
         )
     if precision == "bf16":
         return VggtOmegaPrecisionSpec(
             name=precision,
             compute_dtype=mx.bfloat16,
+            camera_trunk_dtype=mx.bfloat16,
             residual_dtype=mx.float32,
             cache_dtype=mx.bfloat16,
             quantize_aggregator=False,
@@ -122,11 +145,13 @@ def resolve_vggt_omega_precision(
             quant_scale_dtype=None,
             group_size=group_size,
             exempt_prefixes=exempt,
+            fp32_prefixes=fp32_only,
         )
     if precision == "int8-backbone":
         return VggtOmegaPrecisionSpec(
             name=precision,
             compute_dtype=mx.bfloat16,
+            camera_trunk_dtype=mx.bfloat16,
             residual_dtype=mx.float32,
             cache_dtype=mx.bfloat16,
             quantize_aggregator=True,
@@ -134,10 +159,12 @@ def resolve_vggt_omega_precision(
             quant_scale_dtype=mx.bfloat16,
             group_size=group_size,
             exempt_prefixes=exempt,
+            fp32_prefixes=fp32_only,
         )
     return VggtOmegaPrecisionSpec(
         name=precision,
         compute_dtype=mx.bfloat16,
+        camera_trunk_dtype=mx.bfloat16,
         residual_dtype=mx.float32,
         cache_dtype=mx.bfloat16,
         quantize_aggregator=True,
@@ -145,6 +172,7 @@ def resolve_vggt_omega_precision(
         quant_scale_dtype=mx.bfloat16,
         group_size=group_size,
         exempt_prefixes=exempt,
+        fp32_prefixes=fp32_only,
     )
 
 
@@ -223,8 +251,13 @@ def vggt_omega_linear(
         y = mx.matmul(x_in, weight.T)
 
     if bias is not None:
-        b_in = bias.astype(y.dtype) if bias.dtype != y.dtype else bias
-        y = y + b_in
+        if output_dtype == mx.float32 and bias.dtype == mx.float32:
+            if y.dtype != mx.float32:
+                y = y.astype(mx.float32)
+            y = y + bias
+        else:
+            b_in = bias.astype(y.dtype) if bias.dtype != y.dtype else bias
+            y = y + b_in
     if output_dtype is not None and y.dtype != output_dtype:
         y = y.astype(output_dtype)
     return y

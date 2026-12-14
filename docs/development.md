@@ -44,6 +44,7 @@ uv run mlx-spatial-hyworld2 --help
 uv run mlx-spatial-lito --help
 uv run mlx-spatial-mapanything --help
 uv run mlx-spatial-pixal3d --help
+uv run mlx-spatial-vggt-omega --help
 ```
 
 ## Local Assets
@@ -96,6 +97,10 @@ weight bundles.
 - MapAnything generates a miniature checkpoint and runs asset inspection,
   safetensors loading, encoder, multi-view information sharing, prediction
   heads, geometry postprocess, and NPZ writing.
+- VGGT-Omega generates a miniature `.pt` checkpoint and runs streaming ZIP
+  inspection, in-RAM INT8 quantization, DINOv3 stem and alternating aggregator,
+  camera and NHWC DPT heads, BLAS unprojection, depth-edge filtered PLY/NPZ/JSON
+  export, and KLD calibration.
 
 ### TRELLIS.2 Synthetic Miniature
 

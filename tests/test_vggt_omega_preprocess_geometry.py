@@ -6,6 +6,7 @@ from mlx_spatial.vggt_omega_geometry import (
     build_point_confidence_mask,
     camera_to_encoding,
     closed_form_inverse_se3,
+    compute_depth_edge_mask,
     encoding_to_camera,
     mat_to_quat,
     quat_to_mat,
@@ -80,6 +81,7 @@ def test_quaternion_and_camera_encoding_roundtrip_and_unprojection():
         assert np.isclose(np.linalg.det(mat), 1.0, atol=1e-6)
 
     recovered_quats = mat_to_quat(mats)
+    assert np.all(recovered_quats[..., 3] >= 0.0)
     recovered_mats = quat_to_mat(recovered_quats)
     errs = rotation_geodesic_error_deg(recovered_mats, mats)
     assert np.max(errs) < 1e-3
@@ -179,3 +181,57 @@ def test_preprocess_non_rgba_alpha_modes_composite_over_white():
     pal.info["transparency"] = 0
     out_pal = preprocess_vggt_omega_pil_images([pal], image_resolution=32, mode="balanced", patch_size=16)
     np.testing.assert_allclose(out_pal.images_nhwc[0, 16, 16], np.array([1.0, 1.0, 1.0]), atol=1e-5)
+
+
+def test_discovery_skips_macos_dotfiles_natural_sorts_and_depth_edge_filters(tmp_path):
+    # Create out-of-order numbered images + macOS AppleDouble dotfile junk.
+    for name in ("frame_10.png", "frame_2.png", "frame_1.png"):
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(tmp_path / name)
+    (tmp_path / "._frame_1.png").write_bytes(b"not an image")
+
+    discovered = discover_vggt_omega_images(tmp_path)
+    assert [p.name for p in discovered] == ["frame_1.png", "frame_2.png", "frame_10.png"]
+
+    # EXIF orientation tag 6 (rotate 90 CW) on 64x32 image -> 32x64 when exif_transpose=True
+    exif_path = tmp_path / "rotated.jpg"
+    img = Image.new("RGB", (64, 32), (100, 150, 200))
+    exif = img.getexif()
+    exif[274] = 6  # Orientation = Rotate 90 CW
+    img.save(exif_path, exif=exif)
+
+    transposed = load_and_preprocess_vggt_omega_images(exif_path, image_resolution=64, exif_transpose=True)
+    raw = load_and_preprocess_vggt_omega_images(exif_path, image_resolution=64, exif_transpose=False)
+    assert transposed.original_sizes == ((64, 32),)
+    assert raw.original_sizes == ((32, 64),)
+    assert transposed.crop_boxes_xyxy == ((0, 0, 32, 64),)
+    assert transposed.pad_top_left_hw == ((0, 0),)
+
+    # 3x3 relative depth discontinuity ("flying pixel") mask
+    step_depth = np.ones((1, 8, 8), dtype=np.float32)
+    step_depth[:, :, 4:] = 5.0
+    edges = compute_depth_edge_mask(step_depth, rtol=0.03)
+    assert edges.shape == (1, 8, 8)
+    assert edges[0, 4, 3] and edges[0, 4, 4]
+    assert not edges[0, 4, 0] and not edges[0, 4, 7]
+
+    conf = np.ones_like(step_depth) * 10.0
+    mask_edges_filtered = build_point_confidence_mask(
+        step_depth, conf, conf_percentile=0.0, edge_rtol=0.03
+    )
+    mask_edges_kept = build_point_confidence_mask(
+        step_depth, conf, conf_percentile=0.0, edge_rtol=None
+    )
+    assert not mask_edges_filtered[0, 4, 3]
+    assert mask_edges_kept[0, 4, 3]
+
+    # NaN hole adjacent to a real edge must NOT hide the edge, Inf must be flagged, and empty axis works.
+    nan_depth = step_depth.copy()
+    nan_depth[0, 3, 3] = np.nan
+    nan_depth[0, 0, 0] = np.inf
+    nan_edges = compute_depth_edge_mask(nan_depth, rtol=0.03)
+    assert nan_edges[0, 4, 3]  # neighbor of NaN hole still sees the 1.0->5.0 step edge!
+    assert nan_edges[0, 3, 3]  # NaN itself flagged
+    assert nan_edges[0, 0, 0]  # Inf itself flagged
+    assert compute_depth_edge_mask(np.empty((1, 0, 4), dtype=np.float32)).shape == (1, 0, 4)
+    with pytest.raises(ValueError, match="finite and positive"):
+        compute_depth_edge_mask(step_depth, rtol=float("nan"))

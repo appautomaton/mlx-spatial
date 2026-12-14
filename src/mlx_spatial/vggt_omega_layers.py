@@ -185,17 +185,25 @@ def _scaled_dot_product_attention(
     v: mx.array,
     *,
     scale: float,
-    query_chunk_threshold: int = VGGT_OMEGA_QUERY_CHUNK_THRESHOLD,
+    query_chunk_threshold: int | None = None,
     query_chunk_size: int = VGGT_OMEGA_QUERY_CHUNK_SIZE,
 ) -> mx.array:
+    """Run MLX fast SDPA directly so steel_attention NAX keeps its zero-copy output layout."""
+
     seq_len = int(q.shape[2])
-    if seq_len <= query_chunk_threshold:
+    if query_chunk_threshold is None or seq_len <= query_chunk_threshold:
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
     chunks: list[mx.array] = []
     for start in range(0, seq_len, query_chunk_size):
         end = min(seq_len, start + query_chunk_size)
         chunks.append(mx.fast.scaled_dot_product_attention(q[:, :, start:end, :], k, v, scale=scale))
     return mx.concatenate(chunks, axis=2)
+
+
+def _linear_effective_dtype(weight: LinearWeight, default_dtype: mx.Dtype) -> mx.Dtype:
+    if isinstance(weight, mx.array) and weight.dtype == mx.float32:
+        return mx.float32
+    return default_dtype
 
 
 def run_attention_block(
@@ -216,13 +224,21 @@ def run_attention_block(
     head_dim = embed_dim // num_heads
     scale = head_dim**-0.5
 
-    # Attention sub-block: LayerNorm runs in residual dtype (fp32 under autocast), linears in compute dtype.
+    attn_dtype = _linear_effective_dtype(block.qkv_weight, compute_dtype)
+    mlp_hidden_dtype = (
+        mx.float32
+        if _linear_effective_dtype(block.fc1_weight, compute_dtype) == mx.float32
+        or _linear_effective_dtype(block.fc2_weight, compute_dtype) == mx.float32
+        else compute_dtype
+    )
+
+    # Attention sub-block: LayerNorm runs in residual dtype (fp32 under autocast).
     x_norm1 = fast_layer_norm(x, block.norm1_weight, block.norm1_bias)
     qkv = vggt_omega_linear(
         x_norm1,
         block.qkv_weight,
         block.qkv_bias,
-        output_dtype=compute_dtype,
+        output_dtype=attn_dtype,
     )
     qkv = qkv.reshape(batch_size, seq_len, 3, num_heads, head_dim)
     q = mx.transpose(qkv[:, :, 0, :, :], (0, 2, 1, 3))
@@ -240,21 +256,28 @@ def run_attention_block(
         if any(field is None for field in qk_norm_fields):
             raise ValueError("QK-norm requires q_norm_weight, q_norm_bias, k_norm_weight, and k_norm_bias")
         q_norm_w, q_norm_b, k_norm_w, k_norm_b = qk_norm_fields
-        q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
-        k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
-        q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
-        k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
         if rope_sin_cos is not None:
+            q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
+            k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
+            q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
+            k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
             q_f, k_f = apply_2d_rope_with_prefix_skip(q_f, k_f, rope_sin_cos[0], rope_sin_cos[1])
-        q = q_f.astype(compute_dtype) if compute_dtype != mx.float32 else q_f
-        k = k_f.astype(compute_dtype) if compute_dtype != mx.float32 else k_f
+            q = q_f.astype(attn_dtype) if attn_dtype != mx.float32 else q_f
+            k = k_f.astype(attn_dtype) if attn_dtype != mx.float32 else k_f
+        else:
+            # Normalize and downcast q before upcasting k to halve fp32 peak on long global sequences.
+            q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
+            q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
+            q = q_f.astype(attn_dtype) if attn_dtype != mx.float32 else q_f
+            k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
+            k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
+            k = k_f.astype(attn_dtype) if attn_dtype != mx.float32 else k_f
     elif rope_sin_cos is not None:
         q, k = apply_2d_rope_with_prefix_skip(q, k, rope_sin_cos[0], rope_sin_cos[1])
 
     if probe_sink is not None and probe_name is not None:
-        q_probe = q.astype(mx.float32)
-        if probe_query_indices is not None:
-            q_probe = mx.take(q_probe, probe_query_indices, axis=2)
+        q_sel = mx.take(q, probe_query_indices, axis=2) if probe_query_indices is not None else q
+        q_probe = q_sel.astype(mx.float32)
         k_probe = k.astype(mx.float32)
         logits = mx.matmul(q_probe, mx.swapaxes(k_probe, -1, -2)) * scale
         probe_sink[probe_name] = mx.softmax(logits, axis=-1)
@@ -276,7 +299,7 @@ def run_attention_block(
         x_norm2,
         block.fc1_weight,
         block.fc1_bias,
-        output_dtype=compute_dtype,
+        output_dtype=mlp_hidden_dtype,
     )
     hidden = nn.gelu(hidden)
     mlp_out = vggt_omega_linear(

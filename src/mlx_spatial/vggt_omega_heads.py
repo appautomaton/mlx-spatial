@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,7 +10,14 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .torch_checkpoint import inspect_torch_zip_checkpoint, iter_torch_zip_tensors
+from .mlx_memory import clear_mlx_cache
+from .torch_checkpoint import (
+    TorchZipCheckpoint,
+    _UNSET,
+    inspect_torch_zip_checkpoint,
+    iter_torch_zip_tensors,
+)
+from .vggt_omega_aggregator import _probe_indices
 from .vggt_omega_assets import (
     VggtOmegaModelConfig,
     infer_vggt_omega_config,
@@ -18,11 +25,12 @@ from .vggt_omega_assets import (
 )
 from .vggt_omega_layers import (
     VggtOmegaAttentionBlockWeights,
-    apply_dense_pos_embed_nhwc,
     bilinear_resize_nhwc,
+    create_uv_grid_np,
     fast_layer_norm,
     fold_qkv_bias,
     pixel_shuffle_nhwc,
+    position_grid_to_embed_mx,
     run_attention_block,
 )
 from .vggt_omega_quant import (
@@ -91,6 +99,9 @@ class VggtOmegaCameraHead:
         cached_tokens: Mapping[int, mx.array],
         *,
         patch_token_start: int,
+        probe_layers: Collection[str] | None = None,
+        probe_max_queries: int = 32,
+        probe_sink: dict[str, mx.array] | None = None,
     ) -> mx.array:
         """Predict `(B, S, 9)` camera pose encodings in `float32`."""
 
@@ -112,19 +123,37 @@ class VggtOmegaCameraHead:
             prefix_tokens = prefix_tokens.astype(mx.float32)
 
         x = fast_layer_norm(prefix_tokens, self.token_norm_weight, self.token_norm_bias)
-        x = x.reshape(batch_size, num_frames * patch_token_start, embed_dim)
+        seq_len = num_frames * patch_token_start
+        x = x.reshape(batch_size, seq_len, embed_dim)
 
-        trunk_compute_dtype = (
-            self.precision.compute_dtype if self.precision.quantize_camera_trunk else mx.float32
-        )
-        for block in self.trunk:
+        trunk_compute_dtype = self.precision.camera_trunk_dtype
+        probe_set = set(probe_layers) if probe_layers else set()
+
+        for idx, block in enumerate(self.trunk):
+            probe_key = f"camera.{idx}"
+            use_probe = probe_sink is not None and probe_key in probe_set
+            q_idx = (
+                _probe_indices(
+                    seq_len,
+                    probe_max_queries,
+                    frame_stride=patch_token_start,
+                    num_frames=num_frames,
+                )
+                if use_probe
+                else None
+            )
             x = run_attention_block(
                 x,
                 block,
                 num_heads=self.config.camera_trunk_num_heads,
                 compute_dtype=trunk_compute_dtype,
                 rope_sin_cos=None,
+                probe_query_indices=q_idx,
+                probe_sink=probe_sink if use_probe else None,
+                probe_name=probe_key if use_probe else None,
             )
+            if use_probe and probe_sink is not None:
+                mx.eval(probe_sink[probe_key])
 
         x = x.reshape(batch_size, num_frames, patch_token_start, embed_dim)
         cam_tokens = fast_layer_norm(x[:, :, 0, :], self.trunk_norm_weight, self.trunk_norm_bias)
@@ -192,8 +221,99 @@ class VggtOmegaDenseHead:
         patch_token_start: int,
         frames_chunk_size: int = 8,
     ) -> tuple[mx.array, mx.array]:
-        """Predict `float32` `depth (B, S, H, W, 1)` and `depth_conf (B, S, H, W)`."""
+        """Predict `float32` `depth (B, S, H, W, 1)` and `depth_conf (B, S, H, W)` as MLX arrays."""
 
+        batch_size, num_frames, height, width, patch_h, patch_w, layer_indices = (
+            self._validate_forward_inputs(
+                cached_tokens,
+                image_size_hw=image_size_hw,
+                patch_token_start=patch_token_start,
+                frames_chunk_size=frames_chunk_size,
+            )
+        )
+
+        pos_cache: dict[tuple[int, int, int], mx.array] = {}
+        depth_chunks: list[mx.array] = []
+        conf_chunks: list[mx.array] = []
+        for start in range(0, num_frames, frames_chunk_size):
+            end = min(num_frames, start + frames_chunk_size)
+            depth_c, conf_c = self._forward_chunk(
+                cached_tokens,
+                layer_indices=layer_indices,
+                batch_size=batch_size,
+                frame_start=start,
+                frame_end=end,
+                patch_token_start=patch_token_start,
+                patch_h=patch_h,
+                patch_w=patch_w,
+                image_height=height,
+                image_width=width,
+                pos_cache=pos_cache,
+            )
+            mx.eval(depth_c, conf_c)
+            depth_chunks.append(depth_c)
+            conf_chunks.append(conf_c)
+
+        if len(depth_chunks) == 1:
+            return depth_chunks[0], conf_chunks[0]
+        depth = mx.concatenate(depth_chunks, axis=1)
+        depth_conf = mx.concatenate(conf_chunks, axis=1)
+        mx.eval(depth, depth_conf)
+        return depth, depth_conf
+
+    def forward_numpy(
+        self,
+        cached_tokens: Mapping[int, mx.array],
+        *,
+        image_size_hw: tuple[int, int],
+        patch_token_start: int,
+        frames_chunk_size: int = 8,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Stream evaluated DPT chunks straight into pre-allocated NumPy arrays without MLX concat."""
+
+        batch_size, num_frames, height, width, patch_h, patch_w, layer_indices = (
+            self._validate_forward_inputs(
+                cached_tokens,
+                image_size_hw=image_size_hw,
+                patch_token_start=patch_token_start,
+                frames_chunk_size=frames_chunk_size,
+            )
+        )
+
+        depth_out = np.empty((batch_size, num_frames, height, width, 1), dtype=np.float32)
+        conf_out = np.empty((batch_size, num_frames, height, width), dtype=np.float32)
+        pos_cache: dict[tuple[int, int, int], mx.array] = {}
+
+        for start in range(0, num_frames, frames_chunk_size):
+            end = min(num_frames, start + frames_chunk_size)
+            depth_c, conf_c = self._forward_chunk(
+                cached_tokens,
+                layer_indices=layer_indices,
+                batch_size=batch_size,
+                frame_start=start,
+                frame_end=end,
+                patch_token_start=patch_token_start,
+                patch_h=patch_h,
+                patch_w=patch_w,
+                image_height=height,
+                image_width=width,
+                pos_cache=pos_cache,
+            )
+            mx.eval(depth_c, conf_c)
+            depth_out[:, start:end] = np.asarray(depth_c.astype(mx.float32))
+            conf_out[:, start:end] = np.asarray(conf_c.astype(mx.float32))
+            del depth_c, conf_c
+
+        return depth_out, conf_out
+
+    def _validate_forward_inputs(
+        self,
+        cached_tokens: Mapping[int, mx.array],
+        *,
+        image_size_hw: tuple[int, int],
+        patch_token_start: int,
+        frames_chunk_size: int,
+    ) -> tuple[int, int, int, int, int, int, tuple[int, ...]]:
         if frames_chunk_size <= 0:
             raise ValueError(f"frames_chunk_size must be positive, got {frames_chunk_size}")
         height, width = int(image_size_hw[0]), int(image_size_hw[1])
@@ -213,40 +333,31 @@ class VggtOmegaDenseHead:
                 raise ValueError(f"aggregator did not cache layer {layer_idx} required by DenseHead")
 
         sample = cached_tokens[layer_indices[0]]
+        if sample.ndim != 4:
+            raise ValueError(f"cached tokens must have shape (B, S, N, C), got {sample.shape}")
         batch_size, num_frames, num_tokens, _ = (int(dim) for dim in sample.shape)
+        if batch_size <= 0 or num_frames <= 0:
+            raise ValueError(
+                f"batch_size and num_frames must be positive, got {(batch_size, num_frames)}"
+            )
+        if patch_token_start < 0 or patch_token_start > num_tokens:
+            raise ValueError(
+                f"patch_token_start ({patch_token_start}) must be in [0, {num_tokens}]"
+            )
+        for layer_idx in layer_indices[1:]:
+            layer_tok = cached_tokens[layer_idx]
+            if layer_tok.ndim != 4 or tuple(layer_tok.shape[:3]) != (batch_size, num_frames, num_tokens):
+                raise ValueError(
+                    f"cached layer {layer_idx} shape {layer_tok.shape} does not match "
+                    f"expected leading dimensions {(batch_size, num_frames, num_tokens)}"
+                )
         expected_patches = patch_h * patch_w
         if num_tokens - patch_token_start != expected_patches:
             raise ValueError(
                 f"patch token count ({num_tokens - patch_token_start}) does not match "
                 f"patch grid {patch_h}x{patch_w}={expected_patches}"
             )
-
-        depth_chunks: list[mx.array] = []
-        conf_chunks: list[mx.array] = []
-        for start in range(0, num_frames, frames_chunk_size):
-            end = min(num_frames, start + frames_chunk_size)
-            depth_c, conf_c = self._forward_chunk(
-                cached_tokens,
-                layer_indices=layer_indices,
-                batch_size=batch_size,
-                frame_start=start,
-                frame_end=end,
-                patch_token_start=patch_token_start,
-                patch_h=patch_h,
-                patch_w=patch_w,
-                image_height=height,
-                image_width=width,
-            )
-            mx.eval(depth_c, conf_c)
-            depth_chunks.append(depth_c)
-            conf_chunks.append(conf_c)
-
-        if len(depth_chunks) == 1:
-            return depth_chunks[0], conf_chunks[0]
-        depth = mx.concatenate(depth_chunks, axis=1)
-        depth_conf = mx.concatenate(conf_chunks, axis=1)
-        mx.eval(depth, depth_conf)
-        return depth, depth_conf
+        return batch_size, num_frames, height, width, patch_h, patch_w, layer_indices
 
     def _forward_chunk(
         self,
@@ -261,6 +372,7 @@ class VggtOmegaDenseHead:
         patch_w: int,
         image_height: int,
         image_width: int,
+        pos_cache: dict[tuple[int, int, int], mx.array],
     ) -> tuple[mx.array, mx.array]:
         chunk_frames = frame_end - frame_start
         n_frames = batch_size * chunk_frames
@@ -274,8 +386,12 @@ class VggtOmegaDenseHead:
             x = fast_layer_norm(x, self.norm_weight, self.norm_bias)
             x = x.reshape(n_frames, patch_h, patch_w, -1)
             x = _conv2d_nhwc(x, self.projects[feat_idx], stride=1, padding=0)
-            x = apply_dense_pos_embed_nhwc(
-                x, image_width=image_width, image_height=image_height, ratio=0.1
+            x = _apply_cached_pos_embed_nhwc(
+                x,
+                image_width=image_width,
+                image_height=image_height,
+                pos_cache=pos_cache,
+                ratio=0.1,
             )
             if feat_idx == 0:
                 x = _conv_transpose2d_nhwc(x, self.resize_layer_0_convt, stride=4)
@@ -314,8 +430,12 @@ class VggtOmegaDenseHead:
             residual=layer_1_rn,
             target_hw=(int(layer_1_rn.shape[1]), int(layer_1_rn.shape[2])),
         )
-        fused = apply_dense_pos_embed_nhwc(
-            fused, image_width=image_width, image_height=image_height, ratio=0.1
+        fused = _apply_cached_pos_embed_nhwc(
+            fused,
+            image_width=image_width,
+            image_height=image_height,
+            pos_cache=pos_cache,
+            ratio=0.1,
         )
 
         upsample = self.config.dpt_upsample_factor
@@ -334,27 +454,35 @@ class VggtOmegaDenseHead:
 
 
 def load_vggt_omega_camera_head(
-    source: str | Path,
+    source: str | Path | TorchZipCheckpoint,
     *,
     config: VggtOmegaModelConfig | None = None,
     precision: str | VggtOmegaPrecisionSpec = "bf16",
     group_size: int = 64,
     exempt_prefixes: Sequence[str] = (),
+    fp32_prefixes: Sequence[str] = (),
     max_archive_bytes: int | None = 16 * 1024**3,
-    max_tensor_bytes: int | None = 16 * 1024**3,
+    max_tensor_bytes: int | None | object = _UNSET,
 ) -> VggtOmegaCameraHead:
     """Stream `camera_head.*` weights directly from `.pt` into MLX arrays."""
 
-    _, checkpoint_path = resolve_vggt_omega_checkpoint(source)
+    stream_source: str | Path | TorchZipCheckpoint
+    if isinstance(source, TorchZipCheckpoint):
+        stream_source = source
+        source_label = source.path
+    else:
+        _, stream_source = resolve_vggt_omega_checkpoint(source)
+        source_label = stream_source
+
     if config is None:
         infos = inspect_torch_zip_checkpoint(
-            checkpoint_path,
+            stream_source,
             max_archive_bytes=max_archive_bytes,
             max_tensor_bytes=max_tensor_bytes,
         )
         config = infer_vggt_omega_config(infos)
     if not config.has_camera_head:
-        raise ValueError(f"checkpoint does not contain camera_head weights: {checkpoint_path}")
+        raise ValueError(f"checkpoint does not contain camera_head weights: {source_label}")
 
     spec = (
         precision
@@ -363,10 +491,11 @@ def load_vggt_omega_camera_head(
             precision,
             group_size=group_size,
             exempt_prefixes=exempt_prefixes,
+            fp32_prefixes=fp32_prefixes,
         )
     )
 
-    trunk_bias_dtype = spec.compute_dtype if spec.quantize_camera_trunk else mx.float32
+    trunk_dtype = spec.camera_trunk_dtype
     tensors: dict[str, object] = {}
     qkv_bias_raw: dict[str, np.ndarray] = {}
     qkv_mask_raw: dict[str, np.ndarray] = {}
@@ -380,7 +509,7 @@ def load_vggt_omega_camera_head(
             pending_eval.clear()
 
     for name, arr in iter_torch_zip_tensors(
-        checkpoint_path,
+        stream_source,
         prefixes=("camera_head.",),
         copy=False,
         max_archive_bytes=max_archive_bytes,
@@ -388,9 +517,12 @@ def load_vggt_omega_camera_head(
     ):
         if name.endswith(".attn.qkv.bias"):
             block_prefix = name[: -len(".attn.qkv.bias")]
+            bias_dtype = spec.linear_weight_dtype(
+                f"{block_prefix}.attn.qkv.weight", default_dtype=trunk_dtype
+            )
             mask = qkv_mask_raw.pop(block_prefix, None)
             if mask is not None:
-                folded = fold_qkv_bias(arr, mask, dtype=trunk_bias_dtype)
+                folded = fold_qkv_bias(arr, mask, dtype=bias_dtype)
                 tensors[f"{block_prefix}.attn.qkv.effective_bias"] = folded
                 if folded is not None:
                     queue_eval(folded)
@@ -400,9 +532,12 @@ def load_vggt_omega_camera_head(
 
         if name.endswith(".attn.qkv.bias_mask"):
             block_prefix = name[: -len(".attn.qkv.bias_mask")]
+            bias_dtype = spec.linear_weight_dtype(
+                f"{block_prefix}.attn.qkv.weight", default_dtype=trunk_dtype
+            )
             bias = qkv_bias_raw.pop(block_prefix, None)
             if bias is not None:
-                folded = fold_qkv_bias(bias, arr, dtype=trunk_bias_dtype)
+                folded = fold_qkv_bias(bias, arr, dtype=bias_dtype)
                 tensors[f"{block_prefix}.attn.qkv.effective_bias"] = folded
                 if folded is not None:
                     queue_eval(folded)
@@ -411,7 +546,8 @@ def load_vggt_omega_camera_head(
             continue
 
         if spec.should_quantize_key(name):
-            assert spec.quant_scale_dtype is not None
+            if spec.quant_scale_dtype is None:
+                raise ValueError(f"quant_scale_dtype is required for quantized precision {spec.name!r}")
             qmat = quantize_linear_weight(
                 arr,
                 scale_dtype=spec.quant_scale_dtype,
@@ -423,12 +559,29 @@ def load_vggt_omega_camera_head(
             queue_eval(*qmat.arrays())
             continue
 
-        tensor = mx.array(arr).astype(mx.float32)
+        is_trunk_linear_param = name.startswith("camera_head.trunk.") and (
+            name.endswith(".attn.qkv.weight")
+            or name.endswith(".attn.proj.weight")
+            or name.endswith(".attn.proj.bias")
+            or name.endswith(".mlp.fc1.weight")
+            or name.endswith(".mlp.fc1.bias")
+            or name.endswith(".mlp.fc2.weight")
+            or name.endswith(".mlp.fc2.bias")
+        )
+        if is_trunk_linear_param:
+            target_dtype = spec.linear_weight_dtype(name, default_dtype=trunk_dtype)
+        else:
+            target_dtype = mx.float32
+
+        tensor = mx.array(arr).astype(target_dtype)
         tensors[name] = tensor
         queue_eval(tensor)
 
     for block_prefix, bias in qkv_bias_raw.items():
-        tensor = mx.array(bias).astype(trunk_bias_dtype)
+        bias_dtype = spec.linear_weight_dtype(
+            f"{block_prefix}.attn.qkv.weight", default_dtype=trunk_dtype
+        )
+        tensor = mx.array(bias).astype(bias_dtype)
         tensors[f"{block_prefix}.attn.qkv.effective_bias"] = tensor
         queue_eval(tensor)
     if qkv_mask_raw:
@@ -439,6 +592,8 @@ def load_vggt_omega_camera_head(
     if pending_eval:
         mx.eval(*pending_eval)
         pending_eval.clear()
+
+    clear_mlx_cache()
 
     trunk = tuple(
         _assemble_camera_trunk_block(tensors, f"camera_head.trunk.{idx}")
@@ -473,24 +628,31 @@ def load_vggt_omega_camera_head(
 
 
 def load_vggt_omega_dense_head(
-    source: str | Path,
+    source: str | Path | TorchZipCheckpoint,
     *,
     config: VggtOmegaModelConfig | None = None,
     max_archive_bytes: int | None = 16 * 1024**3,
-    max_tensor_bytes: int | None = 16 * 1024**3,
+    max_tensor_bytes: int | None | object = _UNSET,
 ) -> VggtOmegaDenseHead:
     """Stream `dense_head.*` weights from `.pt` into `float32` NHWC MLX tensors."""
 
-    _, checkpoint_path = resolve_vggt_omega_checkpoint(source)
+    stream_source: str | Path | TorchZipCheckpoint
+    if isinstance(source, TorchZipCheckpoint):
+        stream_source = source
+        source_label = source.path
+    else:
+        _, stream_source = resolve_vggt_omega_checkpoint(source)
+        source_label = stream_source
+
     if config is None:
         infos = inspect_torch_zip_checkpoint(
-            checkpoint_path,
+            stream_source,
             max_archive_bytes=max_archive_bytes,
             max_tensor_bytes=max_tensor_bytes,
         )
         config = infer_vggt_omega_config(infos)
     if not config.has_dense_head:
-        raise ValueError(f"checkpoint does not contain dense_head weights: {checkpoint_path}")
+        raise ValueError(f"checkpoint does not contain dense_head weights: {source_label}")
 
     convt_keys = {
         "dense_head.resize_layers.0.weight",
@@ -500,7 +662,7 @@ def load_vggt_omega_dense_head(
     pending_eval: list[mx.array] = []
 
     for name, arr in iter_torch_zip_tensors(
-        checkpoint_path,
+        stream_source,
         prefixes=("dense_head.",),
         copy=False,
         max_archive_bytes=max_archive_bytes,
@@ -523,6 +685,8 @@ def load_vggt_omega_dense_head(
     if pending_eval:
         mx.eval(*pending_eval)
         pending_eval.clear()
+
+    clear_mlx_cache()
 
     norm_w = _pop_mx(tensors, "dense_head.norm.weight")
     norm_b = _pop_mx(tensors, "dense_head.norm.bias")
@@ -567,6 +731,29 @@ def load_vggt_omega_dense_head(
         proj=proj,
         proj_conf=proj_conf,
     )
+
+
+def _apply_cached_pos_embed_nhwc(
+    x_nhwc: mx.array,
+    *,
+    image_width: int,
+    image_height: int,
+    pos_cache: dict[tuple[int, int, int], mx.array],
+    ratio: float = 0.1,
+) -> mx.array:
+    feat_h, feat_w, channels = int(x_nhwc.shape[1]), int(x_nhwc.shape[2]), int(x_nhwc.shape[3])
+    key = (feat_h, feat_w, channels)
+    pos_embed = pos_cache.get(key)
+    if pos_embed is None:
+        uv_grid = create_uv_grid_np(
+            feat_w, feat_h, aspect_ratio=float(image_width) / float(image_height)
+        )
+        pos_embed = (position_grid_to_embed_mx(uv_grid, channels) * float(ratio))[None, :, :, :]
+        mx.eval(pos_embed)
+        pos_cache[key] = pos_embed
+    if pos_embed.dtype != x_nhwc.dtype:
+        pos_embed = pos_embed.astype(x_nhwc.dtype)
+    return x_nhwc + pos_embed
 
 
 def _conv2d_nhwc(x: mx.array, conv: _Conv2dWeights, *, stride: int, padding: int) -> mx.array:

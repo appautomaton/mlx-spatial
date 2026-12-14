@@ -7,9 +7,20 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .torch_checkpoint import TorchCheckpointTensorInfo, inspect_torch_zip_checkpoint
+from .torch_checkpoint import (
+    TorchCheckpointTensorInfo,
+    TorchZipCheckpoint,
+    _UNSET,
+    inspect_torch_zip_checkpoint,
+)
 
 VGGT_OMEGA_REPO_ID = "facebook/VGGT-Omega"
+VGGT_OMEGA_MODEL_URL = "https://huggingface.co/facebook/VGGT-Omega"
+VGGT_OMEGA_ACCESS_NOTE = (
+    "facebook/VGGT-Omega is a gated Hugging Face repository released under the "
+    "FAIR Noncommercial Research License; request access and authenticate with `hf auth login` "
+    "before downloading weights."
+)
 VGGT_OMEGA_DEFAULT_ROOT = "weights/vggt-omega"
 VGGT_OMEGA_CHECKPOINT_FILENAME = "vggt_omega_1b_512.pt"
 VGGT_OMEGA_REGISTER_ONLY_LAYERS = (2, 6, 9, 14, 20)
@@ -222,7 +233,7 @@ def infer_vggt_omega_config(
     register_shape = _require_shape(by_name, "aggregator.register_token", ndim=4)
     num_register_tokens = register_shape[2]
     _require_shape(by_name, "aggregator.camera_token", ndim=4)
-    _require_shape(by_name, "aggregator.rope_embed.periods", ndim=1)
+    agg_periods_shape = _require_shape(by_name, "aggregator.rope_embed.periods", ndim=1)
 
     frame_depth = _infer_contiguous_block_count(by_name, "aggregator.frame_blocks")
     inter_depth = _infer_contiguous_block_count(by_name, "aggregator.inter_frame_blocks")
@@ -235,6 +246,11 @@ def infer_vggt_omega_config(
     head_dim = q_norm_shape[0]
     if head_dim <= 0 or embed_dim % head_dim != 0:
         raise ValueError(f"aggregator embed_dim={embed_dim} is not divisible by head_dim={head_dim}")
+    if agg_periods_shape[0] * 4 != head_dim:
+        raise ValueError(
+            f"aggregator.rope_embed.periods length ({agg_periods_shape[0]}) * 4 "
+            f"does not match head_dim ({head_dim})"
+        )
     num_heads = embed_dim // head_dim
 
     agg_fc1_shape = _require_shape(by_name, "aggregator.frame_blocks.0.mlp.fc1.weight", ndim=2)
@@ -276,6 +292,10 @@ def infer_vggt_omega_config(
         dpt_upsample_factor = int(math.isqrt(proj_out))
         if dpt_upsample_factor * dpt_upsample_factor != proj_out or dpt_upsample_factor <= 0:
             raise ValueError(f"dense_head.proj.weight output channels must be a perfect square, got {proj_out}")
+        if 4 * dpt_upsample_factor != patch_h:
+            raise ValueError(
+                f"dense_head upsample factor ({dpt_upsample_factor}) * 4 does not match patch_size ({patch_h})"
+            )
     else:
         dpt_features = 256
         out_channels = (256, 512, 1024, 1024)
@@ -309,15 +329,16 @@ def infer_vggt_omega_config(
 
 
 def inspect_vggt_omega_checkpoint(
-    source: str | Path = VGGT_OMEGA_DEFAULT_ROOT,
+    source: str | Path | TorchZipCheckpoint = VGGT_OMEGA_DEFAULT_ROOT,
     *,
     required_groups: Sequence[str] = VGGT_OMEGA_COMPONENT_GROUPS,
     max_archive_bytes: int | None = 16 * 1024**3,
-    max_tensor_bytes: int | None = 16 * 1024**3,
+    max_tensor_bytes: int | None | object = _UNSET,
 ) -> VggtOmegaCheckpointInspection:
     """Inspect a local VGGT-Omega `.pt` checkpoint header without reading weights."""
 
-    validation = validate_vggt_omega_assets(source)
+    open_handle = source if isinstance(source, TorchZipCheckpoint) else None
+    validation = validate_vggt_omega_assets(open_handle.path if open_handle is not None else source)
     empty_groups = tuple(VggtOmegaComponentGroup(name=group, keys=()) for group in VGGT_OMEGA_COMPONENT_GROUPS)
     if not validation.ready:
         return VggtOmegaCheckpointInspection(
@@ -337,13 +358,15 @@ def inspect_vggt_omega_checkpoint(
                     "checkpoint_path": str(validation.checkpoint_path),
                     "missing": list(validation.missing),
                     "download_command": vggt_omega_download_command(validation.root),
+                    "access_note": VGGT_OMEGA_ACCESS_NOTE,
+                    "model_url": VGGT_OMEGA_MODEL_URL,
                 },
             ),
         )
 
     try:
         tensor_infos = inspect_torch_zip_checkpoint(
-            validation.checkpoint_path,
+            open_handle if open_handle is not None else validation.checkpoint_path,
             max_archive_bytes=max_archive_bytes,
             max_tensor_bytes=max_tensor_bytes,
         )
@@ -485,10 +508,12 @@ def _default_cached_layers(depth: int) -> tuple[int, int, int, int]:
 
 
 __all__ = [
+    "VGGT_OMEGA_ACCESS_NOTE",
     "VGGT_OMEGA_CHECKPOINT_FILENAME",
     "VGGT_OMEGA_COMPONENT_GROUPS",
     "VGGT_OMEGA_DEFAULT_CACHED_LAYERS",
     "VGGT_OMEGA_DEFAULT_ROOT",
+    "VGGT_OMEGA_MODEL_URL",
     "VGGT_OMEGA_REGISTER_ONLY_LAYERS",
     "VGGT_OMEGA_REPO_ID",
     "VggtOmegaAssetBlocker",

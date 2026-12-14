@@ -9,7 +9,13 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from .torch_checkpoint import inspect_torch_zip_checkpoint, iter_torch_zip_tensors
+from .mlx_memory import clear_mlx_cache
+from .torch_checkpoint import (
+    TorchZipCheckpoint,
+    _UNSET,
+    inspect_torch_zip_checkpoint,
+    iter_torch_zip_tensors,
+)
 from .vggt_omega_assets import (
     VggtOmegaModelConfig,
     infer_vggt_omega_config,
@@ -91,26 +97,44 @@ class VggtOmegaAggregator:
         probe_layers: Collection[str] | None = None,
         probe_max_queries: int = 32,
         eval_interval: int = 2,
+        frame_batch_size: int | None = 16,
     ) -> VggtOmegaAggregatorOutput:
         """Run DINOv3 patch encoder and alternating frame / inter-frame attention.
 
         Args:
             images_nhwc: `[0, 1]` RGB images of shape `(S, H, W, 3)` or `(B, S, H, W, 3)`.
-            probe_layers: Optional layer keys such as `"patch.0"`, `"frame.23"`, `"inter.23"`
-                for attention-distribution KLD calibration (not used during standard inference).
+            probe_layers: Optional layer keys such as `"patch.0"`, `"patch.1"`, `"frame.23"`,
+                `"inter.2"`, `"inter.23"` for attention-distribution KLD calibration.
             probe_max_queries: Maximum query tokens sampled per probed layer.
             eval_interval: Evaluate intermediate token state every N blocks to cap lazy graph RAM.
+            frame_batch_size: Optional batch ceiling for frame-independent `patch_embed` and
+                `frame_blocks` (bounds stem activation RAM to O(1) for long video sequences).
         """
 
-        images = images_nhwc if isinstance(images_nhwc, mx.array) else mx.array(images_nhwc)
-        if images.ndim == 4:
-            images = images[None, :, :, :, :]
-        if images.ndim != 5 or int(images.shape[-1]) != 3:
-            raise ValueError(
-                f"images_nhwc must have shape (S, H, W, 3) or (B, S, H, W, 3), got {images.shape}"
-            )
+        if frame_batch_size is not None and frame_batch_size <= 0:
+            raise ValueError(f"frame_batch_size must be positive when set, got {frame_batch_size}")
 
-        batch_size, num_frames, height, width, _ = (int(dim) for dim in images.shape)
+        if isinstance(images_nhwc, np.ndarray):
+            raw_images_np: np.ndarray | None = images_nhwc
+            if raw_images_np.ndim == 4:
+                raw_images_np = raw_images_np[None, :, :, :, :]
+            if raw_images_np.ndim != 5 or int(raw_images_np.shape[-1]) != 3:
+                raise ValueError(
+                    f"images_nhwc must have shape (S, H, W, 3) or (B, S, H, W, 3), got {images_nhwc.shape}"
+                )
+            batch_size, num_frames, height, width, _ = (int(dim) for dim in raw_images_np.shape)
+            raw_images_mx: mx.array | None = None
+        else:
+            raw_images_np = None
+            raw_images_mx = images_nhwc
+            if raw_images_mx.ndim == 4:
+                raw_images_mx = raw_images_mx[None, :, :, :, :]
+            if raw_images_mx.ndim != 5 or int(raw_images_mx.shape[-1]) != 3:
+                raise ValueError(
+                    f"images_nhwc must have shape (S, H, W, 3) or (B, S, H, W, 3), got {images_nhwc.shape}"
+                )
+            batch_size, num_frames, height, width, _ = (int(dim) for dim in raw_images_mx.shape)
+
         if batch_size <= 0 or num_frames <= 0:
             raise ValueError(
                 f"batch_size and num_frames must be positive, got {(batch_size, num_frames)}"
@@ -127,60 +151,111 @@ class VggtOmegaAggregator:
         compute_dtype = self.precision.compute_dtype
         residual_dtype = self.precision.residual_dtype
         cache_dtype = self.precision.cache_dtype
+        proj_dtype = self.patch_proj_weight_ohwi.dtype
         probe_set = set(probe_layers) if probe_layers else set()
         probe_sink: dict[str, mx.array] = {}
 
-        # ImageNet normalization in float32 matching upstream Aggregator.forward.
-        mean = mx.array(_IMAGENET_MEAN, dtype=mx.float32).reshape(1, 1, 1, 1, 3)
-        std = mx.array(_IMAGENET_STD, dtype=mx.float32).reshape(1, 1, 1, 1, 3)
-        normed = (images.astype(mx.float32) - mean) / std
-        flat_images = normed.reshape(batch_size * num_frames, height, width, 3).astype(compute_dtype)
+        mean = mx.array(_IMAGENET_MEAN, dtype=mx.float32).reshape(1, 1, 1, 3)
+        std = mx.array(_IMAGENET_STD, dtype=mx.float32).reshape(1, 1, 1, 3)
+        total_frames = batch_size * num_frames
+        flat_images_np = (
+            raw_images_np.reshape(total_frames, height, width, 3)
+            if raw_images_np is not None
+            else None
+        )
+        flat_images_mx = (
+            raw_images_mx.reshape(total_frames, height, width, 3)
+            if raw_images_mx is not None
+            else None
+        )
 
-        # DINOv3 patch_embed stem: Conv2d(3 -> C, k=16, s=16) in NHWC.
-        patch_feat = mx.conv2d(
-            flat_images,
-            self.patch_proj_weight_ohwi,
-            stride=patch_size,
-            padding=0,
-        )
-        patch_feat = patch_feat + self.patch_proj_bias.reshape(1, 1, 1, -1)
-        patch_tokens = patch_feat.reshape(batch_size * num_frames, num_patches, self.config.embed_dim)
-        patch_tokens = patch_tokens.astype(residual_dtype)
-
-        cls_tok = mx.broadcast_to(
-            self.patch_cls_token.astype(residual_dtype),
-            (batch_size * num_frames, 1, self.config.embed_dim),
-        )
-        storage_tok = mx.broadcast_to(
-            self.patch_storage_tokens.astype(residual_dtype),
-            (batch_size * num_frames, self.config.patch_embed_storage_tokens, self.config.embed_dim),
-        )
-        x_pe = mx.concatenate((cls_tok, storage_tok, patch_tokens), axis=1)
         pe_rope = build_2d_rope_sin_cos(height_patches, width_patches, self.patch_rope_periods)
+        pe_prefix = self.config.patch_embed_prefix_tokens
+        pe_seq_len = pe_prefix + num_patches
 
-        for idx, block in enumerate(self.patch_blocks):
-            probe_key = f"patch.{idx}"
-            use_probe = probe_key in probe_set
-            q_idx = _probe_indices(int(x_pe.shape[1]), probe_max_queries) if use_probe else None
-            x_pe = run_attention_block(
-                x_pe,
-                block,
-                num_heads=self.config.patch_embed_num_heads,
-                compute_dtype=compute_dtype,
-                rope_sin_cos=pe_rope,
-                probe_query_indices=q_idx,
-                probe_sink=probe_sink if use_probe else None,
-                probe_name=probe_key if use_probe else None,
+        # Frame-independent DINOv3 stem: normalize & run per tile so raw images stay O(tile_size) on GPU.
+        tile_size = (
+            total_frames
+            if frame_batch_size is None or total_frames <= frame_batch_size
+            else frame_batch_size
+        )
+        pe_chunks: list[mx.array] = []
+        pe_probe_chunks: dict[str, list[mx.array]] = {}
+
+        for start in range(0, total_frames, tile_size):
+            end = min(total_frames, start + tile_size)
+            n_tile = end - start
+            tile_raw = (
+                mx.array(flat_images_np[start:end])
+                if flat_images_np is not None
+                else flat_images_mx[start:end]  # type: ignore[index]
             )
-            if use_probe:
-                mx.eval(probe_sink[probe_key])
-            if eval_interval > 0 and ((idx + 1) % eval_interval == 0):
-                mx.eval(x_pe)
+            tile_normed = ((tile_raw.astype(mx.float32) - mean) / std).astype(proj_dtype)
+            del tile_raw
+            patch_feat = mx.conv2d(
+                tile_normed,
+                self.patch_proj_weight_ohwi,
+                stride=patch_size,
+                padding=0,
+            )
+            del tile_normed
+            patch_feat = patch_feat + self.patch_proj_bias.astype(patch_feat.dtype).reshape(1, 1, 1, -1)
+            patch_tokens = patch_feat.reshape(n_tile, num_patches, self.config.embed_dim).astype(
+                residual_dtype
+            )
+            del patch_feat
+            cls_tok = mx.broadcast_to(
+                self.patch_cls_token.astype(residual_dtype),
+                (n_tile, 1, self.config.embed_dim),
+            )
+            storage_tok = mx.broadcast_to(
+                self.patch_storage_tokens.astype(residual_dtype),
+                (n_tile, self.config.patch_embed_storage_tokens, self.config.embed_dim),
+            )
+            x_pe = mx.concatenate((cls_tok, storage_tok, patch_tokens), axis=1)
+            del cls_tok, storage_tok, patch_tokens
 
-        x_pe = fast_layer_norm(x_pe, self.patch_final_norm_weight, self.patch_final_norm_bias)
-        x_pe = x_pe[:, self.config.patch_embed_prefix_tokens :, :]
-        x_pe = x_pe.reshape(batch_size, num_frames, num_patches, self.config.embed_dim)
-        mx.eval(x_pe)
+            for idx, block in enumerate(self.patch_blocks):
+                probe_key = f"patch.{idx}"
+                use_probe = probe_key in probe_set
+                q_idx = (
+                    _probe_indices(pe_seq_len, probe_max_queries, prefix_count=pe_prefix)
+                    if use_probe
+                    else None
+                )
+                local_probe: dict[str, mx.array] | None = {} if use_probe else None
+                x_pe = run_attention_block(
+                    x_pe,
+                    block,
+                    num_heads=self.config.patch_embed_num_heads,
+                    compute_dtype=compute_dtype,
+                    rope_sin_cos=pe_rope,
+                    probe_query_indices=q_idx,
+                    probe_sink=local_probe,
+                    probe_name=probe_key if use_probe else None,
+                )
+                if use_probe and local_probe is not None:
+                    mx.eval(local_probe[probe_key])
+                    pe_probe_chunks.setdefault(probe_key, []).append(local_probe[probe_key])
+                if eval_interval > 0 and ((idx + 1) % eval_interval == 0):
+                    mx.eval(x_pe)
+
+            x_pe = fast_layer_norm(x_pe, self.patch_final_norm_weight, self.patch_final_norm_bias)
+            x_pe = x_pe[:, pe_prefix:, :]
+            mx.eval(x_pe)
+            pe_chunks.append(x_pe)
+            del x_pe
+
+        del raw_images_np, raw_images_mx, flat_images_np, flat_images_mx, pe_rope
+
+        for probe_key, chunks in pe_probe_chunks.items():
+            probe_sink[probe_key] = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
+            mx.eval(probe_sink[probe_key])
+        del pe_probe_chunks
+
+        x_pe_all = pe_chunks[0] if len(pe_chunks) == 1 else mx.concatenate(pe_chunks, axis=0)
+        x_pe_all = x_pe_all.reshape(batch_size, num_frames, num_patches, self.config.embed_dim)
+        del pe_chunks
 
         # Prepend frame-0 and non-frame-0 camera + register tokens (patch_token_start = 17).
         cam_tokens = _slice_and_expand_frame_tokens(
@@ -189,7 +264,9 @@ class VggtOmegaAggregator:
         reg_tokens = _slice_and_expand_frame_tokens(
             self.register_token.astype(residual_dtype), batch_size, num_frames
         )
-        tokens = mx.concatenate((cam_tokens, reg_tokens, x_pe), axis=2)
+        tokens = mx.concatenate((cam_tokens, reg_tokens, x_pe_all), axis=2)
+        mx.eval(tokens)
+        del cam_tokens, reg_tokens, x_pe_all
 
         patch_token_start = self.config.patch_token_start
         tokens_per_frame = patch_token_start + num_patches
@@ -200,22 +277,60 @@ class VggtOmegaAggregator:
 
         for idx in range(self.config.aggregator_depth):
             # 1. Per-frame attention WITH aggregator 2D RoPE (prefix = patch_token_start).
-            frame_in = tokens.reshape(batch_size * num_frames, tokens_per_frame, self.config.embed_dim)
+            frame_in = tokens.reshape(total_frames, tokens_per_frame, self.config.embed_dim)
             frame_probe_key = f"frame.{idx}"
             use_frame_probe = frame_probe_key in probe_set
             frame_q_idx = (
-                _probe_indices(tokens_per_frame, probe_max_queries) if use_frame_probe else None
+                _probe_indices(
+                    tokens_per_frame,
+                    probe_max_queries,
+                    prefix_count=patch_token_start,
+                )
+                if use_frame_probe
+                else None
             )
-            frame_out = run_attention_block(
-                frame_in,
-                self.frame_blocks[idx],
-                num_heads=self.config.num_heads,
-                compute_dtype=compute_dtype,
-                rope_sin_cos=agg_rope,
-                probe_query_indices=frame_q_idx,
-                probe_sink=probe_sink if use_frame_probe else None,
-                probe_name=frame_probe_key if use_frame_probe else None,
-            ).reshape(batch_size, num_frames, tokens_per_frame, self.config.embed_dim)
+            if tile_size < total_frames:
+                frame_out_chunks: list[mx.array] = []
+                frame_probe_parts: list[mx.array] = []
+                for start in range(0, total_frames, tile_size):
+                    end = min(total_frames, start + tile_size)
+                    local_fp: dict[str, mx.array] | None = {} if use_frame_probe else None
+                    chunk_out = run_attention_block(
+                        frame_in[start:end],
+                        self.frame_blocks[idx],
+                        num_heads=self.config.num_heads,
+                        compute_dtype=compute_dtype,
+                        rope_sin_cos=agg_rope,
+                        probe_query_indices=frame_q_idx,
+                        probe_sink=local_fp,
+                        probe_name=frame_probe_key if use_frame_probe else None,
+                    )
+                    mx.eval(chunk_out)
+                    frame_out_chunks.append(chunk_out)
+                    if use_frame_probe and local_fp is not None:
+                        mx.eval(local_fp[frame_probe_key])
+                        frame_probe_parts.append(local_fp[frame_probe_key])
+                frame_out = mx.concatenate(frame_out_chunks, axis=0).reshape(
+                    batch_size, num_frames, tokens_per_frame, self.config.embed_dim
+                )
+                mx.eval(frame_out)
+                del frame_out_chunks, chunk_out, frame_in, tokens
+                if use_frame_probe:
+                    probe_sink[frame_probe_key] = mx.concatenate(frame_probe_parts, axis=0)
+                    mx.eval(probe_sink[frame_probe_key])
+                del frame_probe_parts
+            else:
+                frame_out = run_attention_block(
+                    frame_in,
+                    self.frame_blocks[idx],
+                    num_heads=self.config.num_heads,
+                    compute_dtype=compute_dtype,
+                    rope_sin_cos=agg_rope,
+                    probe_query_indices=frame_q_idx,
+                    probe_sink=probe_sink if use_frame_probe else None,
+                    probe_name=frame_probe_key if use_frame_probe else None,
+                ).reshape(batch_size, num_frames, tokens_per_frame, self.config.embed_dim)
+                del frame_in, tokens
 
             # 2. Inter-frame attention (NO RoPE for both register-only and global layers).
             inter_probe_key = f"inter.{idx}"
@@ -225,7 +340,12 @@ class VggtOmegaAggregator:
                     batch_size, num_frames * patch_token_start, self.config.embed_dim
                 )
                 reg_q_idx = (
-                    _probe_indices(num_frames * patch_token_start, probe_max_queries)
+                    _probe_indices(
+                        num_frames * patch_token_start,
+                        probe_max_queries,
+                        frame_stride=patch_token_start,
+                        num_frames=num_frames,
+                    )
                     if use_inter_probe
                     else None
                 )
@@ -245,7 +365,12 @@ class VggtOmegaAggregator:
                     batch_size, num_frames * tokens_per_frame, self.config.embed_dim
                 )
                 global_q_idx = (
-                    _probe_indices(num_frames * tokens_per_frame, probe_max_queries)
+                    _probe_indices(
+                        num_frames * tokens_per_frame,
+                        probe_max_queries,
+                        frame_stride=tokens_per_frame,
+                        num_frames=num_frames,
+                    )
                     if use_inter_probe
                     else None
                 )
@@ -261,21 +386,25 @@ class VggtOmegaAggregator:
                 ).reshape(batch_size, num_frames, tokens_per_frame, self.config.embed_dim)
 
             if idx in cached_set:
-                combined = mx.concatenate((frame_out, inter_out), axis=-1)
-                cached_tokens[idx] = (
-                    combined.astype(cache_dtype) if combined.dtype != cache_dtype else combined
-                )
+                # Cast before concat so cache_dtype=bfloat16 avoids a transient 2048-dim fp32 buffer.
+                f_cache = frame_out.astype(cache_dtype) if frame_out.dtype != cache_dtype else frame_out
+                i_cache = inter_out.astype(cache_dtype) if inter_out.dtype != cache_dtype else inter_out
+                cached_tokens[idx] = mx.concatenate((f_cache, i_cache), axis=-1)
 
             tokens = inter_out
+            del frame_out, inter_out
             eval_targets: list[mx.array] = []
             if use_frame_probe:
                 eval_targets.append(probe_sink[frame_probe_key])
             if use_inter_probe:
                 eval_targets.append(probe_sink[inter_probe_key])
             should_eval_state = (
-                (eval_interval > 0 and (((idx + 1) % eval_interval == 0) or (idx == self.config.aggregator_depth - 1)))
-                or (idx in cached_set)
-            )
+                eval_interval > 0
+                and (
+                    ((idx + 1) % eval_interval == 0)
+                    or (idx == self.config.aggregator_depth - 1)
+                )
+            ) or (idx in cached_set)
             if should_eval_state:
                 eval_targets.append(tokens)
                 if idx in cached_set:
@@ -293,21 +422,27 @@ class VggtOmegaAggregator:
 
 
 def load_vggt_omega_aggregator(
-    source: str | Path,
+    source: str | Path | TorchZipCheckpoint,
     *,
     config: VggtOmegaModelConfig | None = None,
     precision: str | VggtOmegaPrecisionSpec = "bf16",
     group_size: int = 64,
     exempt_prefixes: Sequence[str] = (),
+    fp32_prefixes: Sequence[str] = (),
     max_archive_bytes: int | None = 16 * 1024**3,
-    max_tensor_bytes: int | None = 16 * 1024**3,
+    max_tensor_bytes: int | None | object = _UNSET,
 ) -> VggtOmegaAggregator:
     """Stream `aggregator.*` weights from `.pt` into RAM with optional in-RAM INT8 quantization."""
 
-    _, checkpoint_path = resolve_vggt_omega_checkpoint(source)
+    stream_source: str | Path | TorchZipCheckpoint
+    if isinstance(source, TorchZipCheckpoint):
+        stream_source = source
+    else:
+        _, stream_source = resolve_vggt_omega_checkpoint(source)
+
     if config is None:
         infos = inspect_torch_zip_checkpoint(
-            checkpoint_path,
+            stream_source,
             max_archive_bytes=max_archive_bytes,
             max_tensor_bytes=max_tensor_bytes,
         )
@@ -320,12 +455,13 @@ def load_vggt_omega_aggregator(
             precision,
             group_size=group_size,
             exempt_prefixes=exempt_prefixes,
+            fp32_prefixes=fp32_prefixes,
         )
     )
 
     compute_dtype = spec.compute_dtype
     residual_dtype = spec.residual_dtype
-    tensors: dict[str, mx.array | object] = {}
+    tensors: dict[str, object] = {}
     qkv_bias_raw: dict[str, np.ndarray] = {}
     qkv_mask_raw: dict[str, np.ndarray] = {}
     pending_eval: list[mx.array] = []
@@ -338,7 +474,7 @@ def load_vggt_omega_aggregator(
             pending_eval.clear()
 
     for name, arr in iter_torch_zip_tensors(
-        checkpoint_path,
+        stream_source,
         prefixes=("aggregator.",),
         copy=False,
         max_archive_bytes=max_archive_bytes,
@@ -349,9 +485,12 @@ def load_vggt_omega_aggregator(
 
         if name.endswith(".attn.qkv.bias"):
             block_prefix = name[: -len(".attn.qkv.bias")]
+            bias_dtype = spec.linear_weight_dtype(
+                f"{block_prefix}.attn.qkv.weight", default_dtype=compute_dtype
+            )
             mask = qkv_mask_raw.pop(block_prefix, None)
             if mask is not None:
-                folded = fold_qkv_bias(arr, mask, dtype=compute_dtype)
+                folded = fold_qkv_bias(arr, mask, dtype=bias_dtype)
                 tensors[f"{block_prefix}.attn.qkv.effective_bias"] = folded
                 if folded is not None:
                     queue_eval(folded)
@@ -361,9 +500,12 @@ def load_vggt_omega_aggregator(
 
         if name.endswith(".attn.qkv.bias_mask"):
             block_prefix = name[: -len(".attn.qkv.bias_mask")]
+            bias_dtype = spec.linear_weight_dtype(
+                f"{block_prefix}.attn.qkv.weight", default_dtype=compute_dtype
+            )
             bias = qkv_bias_raw.pop(block_prefix, None)
             if bias is not None:
-                folded = fold_qkv_bias(bias, arr, dtype=compute_dtype)
+                folded = fold_qkv_bias(bias, arr, dtype=bias_dtype)
                 tensors[f"{block_prefix}.attn.qkv.effective_bias"] = folded
                 if folded is not None:
                     queue_eval(folded)
@@ -372,8 +514,9 @@ def load_vggt_omega_aggregator(
             continue
 
         if name == "aggregator.patch_embed.patch_embed.proj.weight":
+            proj_dtype = spec.linear_weight_dtype(name, default_dtype=compute_dtype)
             proj_ohwi = mx.array(np.ascontiguousarray(np.transpose(arr, (0, 2, 3, 1)))).astype(
-                compute_dtype
+                proj_dtype
             )
             tensors[name] = proj_ohwi
             queue_eval(proj_ohwi)
@@ -389,7 +532,8 @@ def load_vggt_omega_aggregator(
             continue
 
         if spec.should_quantize_key(name):
-            assert spec.quant_scale_dtype is not None
+            if spec.quant_scale_dtype is None:
+                raise ValueError(f"quant_scale_dtype is required for quantized precision {spec.name!r}")
             qmat = quantize_linear_weight(
                 arr,
                 scale_dtype=spec.quant_scale_dtype,
@@ -402,7 +546,8 @@ def load_vggt_omega_aggregator(
             continue
 
         if (
-            name.endswith(".ls1.gamma")
+            spec.should_keep_fp32_key(name)
+            or name.endswith(".ls1.gamma")
             or name.endswith(".ls2.gamma")
             or name.endswith(".norm1.weight")
             or name.endswith(".norm1.bias")
@@ -422,7 +567,7 @@ def load_vggt_omega_aggregator(
                 "aggregator.register_token",
             }
         ):
-            target_dtype = residual_dtype
+            target_dtype = mx.float32 if spec.should_keep_fp32_key(name) else residual_dtype
         else:
             target_dtype = compute_dtype
 
@@ -430,9 +575,11 @@ def load_vggt_omega_aggregator(
         tensors[name] = tensor
         queue_eval(tensor)
 
-    # Handle any qkv.bias without a corresponding bias_mask (defensive fallback).
     for block_prefix, bias in qkv_bias_raw.items():
-        tensor = mx.array(bias).astype(compute_dtype)
+        bias_dtype = spec.linear_weight_dtype(
+            f"{block_prefix}.attn.qkv.weight", default_dtype=compute_dtype
+        )
+        tensor = mx.array(bias).astype(bias_dtype)
         tensors[f"{block_prefix}.attn.qkv.effective_bias"] = tensor
         queue_eval(tensor)
     if qkv_mask_raw:
@@ -443,6 +590,8 @@ def load_vggt_omega_aggregator(
     if pending_eval:
         mx.eval(*pending_eval)
         pending_eval.clear()
+
+    clear_mlx_cache()
 
     patch_blocks = tuple(
         _assemble_block(tensors, f"aggregator.patch_embed.blocks.{idx}", expect_qk_norm=False)
@@ -558,11 +707,40 @@ def _slice_and_expand_frame_tokens(
     return mx.concatenate((first, others), axis=1)
 
 
-def _probe_indices(seq_len: int, max_queries: int) -> mx.array:
+def _probe_indices(
+    seq_len: int,
+    max_queries: int,
+    *,
+    prefix_count: int = 0,
+    frame_stride: int = 0,
+    num_frames: int = 0,
+) -> mx.array:
+    """Select probe query indices covering camera/register prefix tokens plus patch samples."""
+
     if max_queries <= 0 or seq_len <= max_queries:
         return mx.arange(seq_len, dtype=mx.int32)
-    idx = np.linspace(0, seq_len - 1, num=max_queries, dtype=np.int32)
-    return mx.array(np.unique(idx))
+
+    priority: list[int] = []
+    if prefix_count > 0:
+        priority.extend(range(min(prefix_count, seq_len)))
+    elif frame_stride > 0 and num_frames > 0:
+        cam_budget = max(1, max_queries // 2)
+        frame_ids = (
+            range(num_frames)
+            if num_frames <= cam_budget
+            else np.unique(np.linspace(0, num_frames - 1, num=cam_budget, dtype=np.int32)).tolist()
+        )
+        priority.extend(f * frame_stride for f in frame_ids if f * frame_stride < seq_len)
+
+    if len(priority) >= max_queries:
+        selected = np.unique(np.array(priority[:max_queries], dtype=np.int32))
+        return mx.array(selected)
+
+    remaining = max_queries - len(priority)
+    start_patch = min(prefix_count, seq_len - 1) if prefix_count > 0 else 0
+    sampled = np.linspace(start_patch, seq_len - 1, num=remaining, dtype=np.int32)
+    combined = np.unique(np.concatenate((np.array(priority, dtype=np.int32), sampled)))
+    return mx.array(combined)
 
 
 __all__ = [

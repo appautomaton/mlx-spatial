@@ -1,10 +1,10 @@
 # VGGT-Omega MLX Pipeline
 
-`mlx-spatial` includes a Torch-free MLX inference pipeline for Meta's `facebook/VGGT-Omega` (`vggt_omega_1b_512.pt`, 1.14B parameters). It streams tensors straight from the official `.pt` ZIP archive in RAM without writing duplicate safetensors or quantized shadow files to SSD.
+`mlx-spatial` includes a Torch-free MLX inference pipeline for Meta's [`facebook/VGGT-Omega`](https://huggingface.co/facebook/VGGT-Omega) (`vggt_omega_1b_512.pt`, 1.14B parameters). It streams tensors straight from the official `.pt` ZIP archive in RAM via single-open `os.pread` reads without writing duplicate safetensors or quantized shadow files to SSD.
 
-## Checkpoint Setup
+## Checkpoint Setup & Access
 
-Download the official checkpoint into your local weights root (outside Git, symlinked under `weights/vggt-omega`):
+`facebook/VGGT-Omega` is a gated Hugging Face repository distributed under the [FAIR Noncommercial Research License](https://huggingface.co/facebook/VGGT-Omega). Request access on Hugging Face and authenticate with `hf auth login`, then download the checkpoint into your local weights root (outside Git, symlinked under `weights/vggt-omega`):
 
 ```bash
 uv run mlx-spatial-vggt-omega download-command
@@ -16,58 +16,63 @@ uv run mlx-spatial-vggt-omega inspect
 
 ## Architecture Summary
 
-1. **Streaming Torch-Free Loader (`torch_checkpoint.py`):** `iter_torch_zip_tensors` reads one uncompressed ZIP member at a time, frees single-reference storages immediately, and materializes MLX buffers in small `mx.eval()` batches so peak load memory stays under ~1.0 GB in `int8-backbone` and ~1.7 GB in `bf16`.
+1. **Streaming Torch-Free Loader (`torch_checkpoint.py`):** `open_torch_zip_checkpoint` parses `data.pkl` once per run and reads uncompressed (`ZIP_STORED`) tensor storages via `os.pread` (bypassing `ZipExtFile` / `zlib.crc32` with zero `mmap` lifetime risk), supporting `FloatStorage`, `HalfStorage`, `BFloat16Storage`, and integer/bool storages. Tensors are cast or quantized on the fly and materialized in 16-tensor `mx.eval()` batches followed by `clear_mlx_cache()`.
 2. **DINOv3 Patch Stem + Alternating Aggregator (`vggt_omega_aggregator.py`):**
    - `Conv2d(3 -> 1024, k=16, s=16)` in NHWC followed by 24 DINOv3 blocks with 2D RoPE (`normalize_coords="max"`, `float32` `periods`) and 5 prefix tokens (`cls` + 4 storage tokens).
-   - 24 alternating `frame_blocks` (with QK-norm in `float32` before 2D RoPE, 17 prefix tokens) and `inter_frame_blocks` (no RoPE, register-only bypass at layers `2, 6, 9, 14, 20`, global attention on the remaining 19 layers).
-   - `LinearKMaskedBias` weights fold `bias * bias_mask` once at load time (zeroing all aggregator `qkv` biases and masking the `K` slice in `camera_head.trunk`).
-   - Residual streams accumulate in `float32` while matrix multiplications and `mx.fast.scaled_dot_product_attention` run in `bfloat16` or INT8 affine `quantized_matmul`.
-3. **Heads & Geometry (`vggt_omega_heads.py`, `vggt_omega_geometry.py`):**
-   - `CameraHead`: 4 cross-frame attention blocks over the 17 camera/register tokens predicting 9D `[tx, ty, tz, qx, qy, qz, qw, fov_h, fov_w]` with `ReLU(fov) + 0.01`, decoded to OpenCV camera-from-world `(3, 4)` extrinsics and `(3, 3)` intrinsics.
-   - `DenseHead`: pure NHWC `float32` DPT head over cached layers `(4, 11, 17, 23)` with separable 1D bilinear interpolation (`align_corners=True`), UV sinusoidal positional embeddings (`ratio=0.1`), `pixel_shuffle(4)`, `exp` depth, and `1 + exp` confidence, chunked across frames.
-   - Unprojection defaults to COLMAP pixel centers (`pixel_center_offset=0.5`, matching `training/losses/unprojection.py` and `(cx, cy) = (W/2, H/2)`). Pass `--pixel-center-offset 0.0` to match upstream `demo_gradio.py` integer pixel indices.
+   - 24 alternating `frame_blocks` (QK-norm in `float32` before 2D RoPE, 17 prefix tokens) and `inter_frame_blocks` (no RoPE, register-only bypass at layers `2, 6, 9, 14, 20`, global attention on the remaining 19 layers).
+   - Frame-independent `patch_embed` and `frame_blocks` automatically tile across `frame_batch_size` (default `16`) so stem activation memory stays $O(1)$ on long sequences.
+   - `LinearKMaskedBias` folds `bias * bias_mask` once at load time (zeroing aggregator `qkv` biases and masking the `K` slice in `camera_head.trunk`).
+   - Residual streams accumulate in `float32`, while attention and matmuls run in `bfloat16` or INT8 affine `quantized_matmul` directly through `mx.fast.scaled_dot_product_attention`. Cached layers `(4, 11, 17, 23)` are stored in `bfloat16` (matching `fp32` cache accuracy within `0.001°` rotation error while halving cache RAM).
+3. **Heads, Geometry & Export (`vggt_omega_heads.py`, `vggt_omega_geometry.py`, `vggt_omega_export.py`):**
+   - `CameraHead`: 4 cross-frame attention blocks over the 17 camera/register tokens (`bfloat16` under `bf16`/`int8-backbone`, INT8 NAX under `int8-trunk`, `float32` under `fp32`) with `float32` norms and `camera_branch` predicting 9D `[tx, ty, tz, qx, qy, qz, qw, fov_h, fov_w]` (`ReLU(fov) + 0.01`).
+   - `DenseHead`: pure NHWC `float32` DPT head with per-run cached UV sinusoidal positional embeddings (`ratio=0.1`), separable 1D bilinear interpolation (`align_corners=True`), `pixel_shuffle(4)`, `exp` depth, and `1 + exp` confidence, streaming chunks directly into pre-allocated NumPy outputs.
+   - Geometry uses BLAS batched unprojection (defaulting to COLMAP `pixel_center_offset=0.5`, pass `--pixel-center-offset 0.0` for verbatim `demo_gradio.py` indices), `w >= 0` canonical quaternions, and default 3x3 relative depth-discontinuity ("flying pixel") filtering (`--edge-rtol 0.03`).
+   - Exporting writes `cameras.json` (with `extrinsics_w2c_3x4`, `extrinsics_c2w_4x4`, `crop_box_xyxy`, and `pad_top_left_hw`), `scene.npz`, index-first stratified binary colored `points.ply`, and `trace.json`.
 
-## Runtime Precision & In-RAM INT8 Calibration
+## Runtime Mixed Precision & In-RAM INT8 Calibration
 
-All precision modes stream straight from `vggt_omega_1b_512.pt` in RAM:
+All precision modes stream straight from `vggt_omega_1b_512.pt` in RAM with zero SSD weight duplication:
 
-- `bf16` (default): `bfloat16` aggregator compute with `float32` residuals and `float32` heads, matching upstream CUDA autocast.
-- `int8-backbone`: runtime `mx.quantize(..., bits=8, group_size=64, mode="affine")` with `bfloat16` scales across all 288 aggregator linear matrices. Keeps `patch_embed.proj`, norms, LayerScale, RoPE, `camera_head`, and `dense_head` unquantized.
-- `int8-trunk`: extends `int8-backbone` to the 16 `camera_head.trunk` linear matrices (304 quantized matrices total).
+- `bf16`: `bfloat16` aggregator and `camera_head.trunk` with `float32` norms, residuals, `camera_branch`, and `DenseHead` (`2.23 GB` resident weights).
+- `int8-backbone`: affine INT8 (`bits=8`, `group_size=64`, `bfloat16` scales) across all 288 aggregator linears, `bfloat16` `camera_head.trunk`, and `float32` heads/norms (`1.44 GB` resident weights).
+- `int8-trunk` (recommended 8-bit preset): affine INT8 (`bits=8`, `group_size=64`, `bfloat16` scales) across all 304 Transformer linears (aggregator + `camera_head.trunk`) with `float32` norms, residuals, `camera_branch`, and `DenseHead` (`1.26 GB` resident weights).
 - `fp32`: full `float32` reference mode for calibration.
+- **Per-layer surgical overrides:** pass `--exempt-prefixes` (keep matching layers in `bfloat16`) or `--fp32-prefixes` (promote specific accuracy-critical layers to `float32`, e.g., `aggregator.patch_embed.blocks.0.,aggregator.patch_embed.blocks.1.`).
 
-All INT8 modes use `bfloat16` scales (`group_size=64` or `128`) so standard MLX `mx.quantized_matmul` runs on PyPI `mlx>=0.32.5` and automatically dispatches Apple M5 Max INT8 NAX kernels on local MLX builds. `float16` scales are intentionally excluded because real 1B checkpoint activations in `patch_embed.blocks.0.mlp.fc2` already exceed `46,500` (near the `65,504` `float16` ceiling).
+All INT8 modes enforce `bfloat16` scales and `group_size` in `{64, 128}` so standard MLX `mx.quantized_matmul` runs on PyPI `mlx>=0.32.5` and automatically dispatches Apple M5 Max INT8 NAX (`qmm_int_nax`) on local MLX builds. `float16` scales are excluded because real 1B activations in `patch_embed.blocks.0.mlp.fc2` already exceed `46,500` (near the `65,504` `float16` ceiling).
 
-### Measured Real-Weight Calibration (Apple M5 Max, `.local-dev` MLX)
+### Measured Real-Weight Calibration v2 (Apple M5 Max, `.local-dev` MLX)
 
-Measured on `weights/vggt-omega/vggt_omega_1b_512.pt` at 512px (`balanced` mode, zero SSD writes):
+Measured on `weights/vggt-omega/vggt_omega_1b_512.pt` at 512px (`balanced` mode, zero SSD writes, including `patch.1`, register-only `inter.2`, and `camera.0` / `camera.3` probes):
 
-| Scene & Reference | Precision (`gs`) | Attn KLD (mean / max) | Conf Spatial KLD | Token Cosine | Rot Error (deg) | Depth AbsRel | Depth delta < 1.05 | World-Point RMSE | Normal Cosine | Peak MLX |
+| Scene (vs `fp32`) | Mode (`gs=64`) | Attn KLD (`p1` / `cam0`) | Prefix / Patch Cos | Conf Mask IoU | Rot Error (deg) | Depth AbsRel | Depth delta < 1.05 | WP nRMSE | Normal Cos | Staged Peak MLX |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `desk` 2 views vs `fp32` | `bf16` | 0.00395 / 0.01395 | 0.000084 | 0.98972 | 0.054 | 0.00464 | 99.60% | 0.0281 | 0.9975 | 2.38 GB |
-| `desk` 2 views vs `fp32` | `int8-backbone` (64) | 0.01156 / 0.03046 | 0.000153 | 0.98176 | 0.078 | 0.00289 | 99.38% | 0.0364 | 0.9963 | 2.09 GB |
-| `desk` 2 views vs `fp32` | `int8-backbone` (128) | 0.01113 / 0.02888 | 0.000330 | 0.98025 | 0.035 | 0.00547 | 98.82% | 0.0853 | 0.9913 | 2.09 GB |
-| `desk` 2 views vs `fp32` | `int8-trunk` (64) | 0.01156 / 0.03046 | 0.000153 | 0.98176 | 0.057 | 0.00289 | 99.38% | 0.0364 | 0.9963 | 2.09 GB |
-| `small-room` 4 views vs `bf16` | `int8-backbone` (64) | 0.01319 / 0.03489 | 0.000054 | 0.98348 | 0.161 | 0.00481 | 99.99% | 0.0053 | 0.9996 | 2.85 GB |
-| `small-room` 4 views vs `bf16` | `int8-trunk` (64) | 0.01319 / 0.03489 | 0.000054 | 0.98348 | 0.178 | 0.00481 | 99.99% | 0.0052 | 0.9996 | 2.85 GB |
+| `desk` 2 views | `bf16` | 0.0196 (`0.202` / `0.0007`) | 0.99995 / 0.9891 | 0.9971 | 0.055 | 0.00464 | 99.60% | 0.0303 | 0.9975 | 2.36 GB |
+| `desk` 2 views | `int8-backbone` | 0.0277 (`0.257` / `0.0006`) | 0.99994 / 0.9807 | 0.9953 | 0.090 | 0.00289 | 99.38% | 0.0391 | 0.9963 | 2.08 GB |
+| `desk` 2 views | `int8-trunk` | 0.0278 (`0.257` / `0.0024`) | 0.99994 / 0.9807 | 0.9953 | 0.057 | 0.00289 | 99.38% | 0.0392 | 0.9963 | 2.08 GB |
+| `small-room` 4 views | `bf16` | 0.0401 (`0.389` / `0.0034`) | 0.99991 / 0.9869 | 0.9839 | 0.089 | 0.00644 | 100.0% | 0.0178 | 0.9994 | 2.95 GB |
+| `small-room` 4 views | `int8-trunk` | 0.0557 (`0.516` / `0.0038`) | 0.99989 / 0.9782 | 0.9846 | 0.156 | 0.00980 | 99.99% | 0.0228 | 0.9992 | 2.86 GB |
+| `small-room` 4 views | `int8-trunk` + `fp32(patch.0+1)` | 0.0198 (`0.117` / `0.0030`) | 0.99988 / 0.9820 | 0.9825 | 0.146 | 0.00516 | 99.99% | 0.0195 | 0.9992 | 2.86 GB |
 
-`int8-backbone` (`group_size=64`) reduces aggregator active weight memory by 45% (`1.76 GB -> 0.96 GB`), matches or beats `bf16` latency on M5 Max across 2 to 16 views (e.g., `1.99s` vs `2.39s` warm aggregator at 8 views, `2.53 GB` vs `3.23 GB` peak MLX), and keeps `depth delta < 1.05` above `99.3%` and surface normal cosine similarity above `0.996`.
+On 16 views (`small-room-16`, `416x624`) with `int8-trunk` (`staged_unload=True`), full cold end-to-end reconstruction plus `cameras.json`, `scene.npz`, 500K `depth_edge`-filtered binary `points.ply`, and `trace.json` runs in `7.42s` (`0.57s` total cold `.pt` load + INT8 quantization, `5.84s` aggregator, `0.36s` DPT, `0.055s` BLAS unproject, `0.245s` full export) at `4.30 GB` peak MLX memory.
 
 ## CLI Usage
 
 ```bash
 # Pure in-RAM reconstruction (no files written unless --output-dir is set)
-uv run mlx-spatial-vggt-omega reconstruct path/to/frames --precision int8-backbone
+uv run mlx-spatial-vggt-omega reconstruct path/to/frames --precision int8-trunk
 
-# Reconstruct and export cameras.json, scene.npz, and binary colored points.ply
+# Reconstruct with surgical fp32 protection on early DINOv3 blocks and export scene artifacts
 uv run mlx-spatial-vggt-omega reconstruct path/to/frames \
-  --precision int8-backbone \
+  --precision int8-trunk \
+  --fp32-prefixes aggregator.patch_embed.blocks.0.,aggregator.patch_embed.blocks.1. \
   --staged-unload \
   --output-dir outputs/vggt-omega/demo
 
-# Run in-RAM KLD and 3D geometry calibration across precision modes
+# Run in-RAM Calibration v2 across precisions and group sizes
 uv run mlx-spatial-vggt-omega calibrate path/to/frames \
   --reference bf16 \
   --precisions bf16,int8-backbone,int8-trunk \
+  --group-sizes 64,128 \
   --max-frames 4
 ```

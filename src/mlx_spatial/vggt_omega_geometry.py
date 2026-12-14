@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 
@@ -74,6 +76,8 @@ def mat_to_quat(matrices: np.ndarray) -> np.ndarray:
         norm = np.linalg.norm(q)
         if norm > 0.0:
             q /= norm
+        if q[3] < 0.0:
+            q = -q
         quats[idx] = q
 
     return quats.reshape(batch_shape + (4,)).astype(np.float32)
@@ -227,8 +231,12 @@ def unproject_depth_to_world_points(
     cam_to_world = closed_form_inverse_se3(ext)
     rot = cam_to_world[:, :3, :3]
     trans = cam_to_world[:, :3, 3]
-    world_points = np.einsum("shwc,sdc->shwd", cam_points, rot) + trans[:, None, None, :]
-    return world_points.astype(np.float32)
+    num_frames, height, width, _ = cam_points.shape
+    world_points = (
+        cam_points.reshape(num_frames, height * width, 3) @ np.swapaxes(rot, -1, -2)
+    ).reshape(num_frames, height, width, 3)
+    world_points += trans[:, None, None, :]
+    return world_points.astype(np.float32, copy=False)
 
 
 def rotation_geodesic_error_deg(
@@ -251,6 +259,50 @@ def rotation_geodesic_error_deg(
     return np.degrees(np.arctan2(sin_angle, cos_angle))
 
 
+def compute_depth_edge_mask(
+    depth: np.ndarray,
+    *,
+    rtol: float = 0.03,
+) -> np.ndarray:
+    """Flag 3x3 relative depth discontinuities ("flying pixels") matching upstream `visual_util.py`."""
+
+    z = np.asarray(depth, dtype=np.float32)
+    if z.ndim == 4 and z.shape[-1] == 1:
+        z = z[..., 0]
+    if z.ndim != 3:
+        raise ValueError(f"depth must have shape (S, H, W) or (S, H, W, 1), got {depth.shape}")
+    if not math.isfinite(rtol) or rtol <= 0.0:
+        raise ValueError(f"rtol must be finite and positive, got {rtol}")
+
+    _, height, width = z.shape
+    if height == 0 or width == 0:
+        return np.zeros(z.shape, dtype=np.bool_)
+    if height == 1 and width == 1:
+        return ~np.isfinite(z)
+
+    finite_z = np.isfinite(z)
+    z_clean = np.where(finite_z, z, np.nan).astype(np.float32, copy=False)
+    padded = np.pad(z_clean, ((0, 0), (1, 1), (1, 1)), mode="edge")
+    max_nbr = z_clean.copy()
+    min_nbr = z_clean.copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            nbr = padded[:, 1 + dy : 1 + dy + height, 1 + dx : 1 + dx + width]
+            # fmax/fmin ignore NaN neighbors so a single NaN hole never masks adjacent real edges.
+            np.fmax(max_nbr, nbr, out=max_nbr)
+            np.fmin(min_nbr, nbr, out=min_nbr)
+
+    with np.errstate(invalid="ignore", over="ignore"):
+        max_nbr -= z_clean
+        np.subtract(z_clean, min_nbr, out=min_nbr)
+        np.fmax(max_nbr, min_nbr, out=max_nbr)
+        denom = np.maximum(np.abs(z_clean), np.float32(1e-6))
+        max_nbr /= denom
+        return (~finite_z) | (~np.isfinite(max_nbr)) | (max_nbr > np.float32(rtol))
+
+
 def build_point_confidence_mask(
     depth: np.ndarray,
     depth_conf: np.ndarray,
@@ -259,8 +311,9 @@ def build_point_confidence_mask(
     conf_percentile: float = 20.0,
     min_conf: float | None = None,
     max_depth: float | None = None,
+    edge_rtol: float | None = 0.03,
 ) -> np.ndarray:
-    """Build a boolean `(S, H, W)` mask filtering padded, non-finite, or low-confidence pixels."""
+    """Build a boolean `(S, H, W)` mask filtering padded, edge, non-finite, or low-confidence pixels."""
 
     z = np.asarray(depth, dtype=np.float32)
     if z.ndim == 4 and z.shape[-1] == 1:
@@ -279,6 +332,8 @@ def build_point_confidence_mask(
         if valid.shape != z.shape:
             raise ValueError(f"valid_masks shape {valid.shape} does not match depth shape {z.shape}")
         mask &= valid
+    if edge_rtol is not None:
+        mask &= ~compute_depth_edge_mask(z, rtol=edge_rtol)
     if max_depth is not None:
         mask &= z <= float(max_depth)
     if min_conf is not None:
@@ -293,6 +348,7 @@ __all__ = [
     "build_point_confidence_mask",
     "camera_to_encoding",
     "closed_form_inverse_se3",
+    "compute_depth_edge_mask",
     "encoding_to_camera",
     "mat_to_quat",
     "quat_to_mat",

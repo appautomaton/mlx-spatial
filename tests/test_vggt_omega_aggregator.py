@@ -246,3 +246,67 @@ def test_aggregator_batched_multiframe_chunked_sdpa_and_align_corners_false(tmp_
     assert up.shape == (1, 8, 8, 1)
     assert np.all(np.isfinite(np.asarray(up)))
     np.testing.assert_allclose(float(np.asarray(up).mean()), float(grid.mean()), atol=1e-5)
+
+
+def test_aggregator_frame_batching_and_fp32_prefixes_mixed_precision(tmp_path):
+    ckpt = write_synthetic_vggt_omega_checkpoint(tmp_path / "mixed.pt", embed_dim=64, num_heads=4)
+    rng = np.random.default_rng(19)
+    images = rng.uniform(0.0, 1.0, size=(1, 5, 16, 16, 3)).astype(np.float32)
+
+    agg_full = load_vggt_omega_aggregator(
+        ckpt,
+        precision="int8-backbone",
+        group_size=64,
+        fp32_prefixes=("aggregator.patch_embed.blocks.0.",),
+    )
+    # 40 total aggregator linears - 4 promoted to fp32 = 36 quantized
+    assert agg_full.quantized_tensor_count == 36
+    assert isinstance(agg_full.patch_blocks[0].fc2_weight, mx.array)
+    assert agg_full.patch_blocks[0].fc2_weight.dtype == mx.float32
+
+    out_unchunked = agg_full.forward(images, frame_batch_size=None, probe_layers=("patch.0", "frame.3"))
+    out_chunked = agg_full.forward(images, frame_batch_size=2, probe_layers=("patch.0", "frame.3"))
+    np.testing.assert_allclose(
+        np.asarray(out_chunked.cached_tokens[3].astype(mx.float32)),
+        np.asarray(out_unchunked.cached_tokens[3].astype(mx.float32)),
+        atol=1e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_chunked.probe_attention_probs["patch.0"]),
+        np.asarray(out_unchunked.probe_attention_probs["patch.0"]),
+        atol=1e-4,
+    )
+
+    # Multi-batch (B=2, S=3) tiling parity across patch/frame/inter probes + partial fc2/proj fp32 promotion
+    images_b2 = rng.uniform(0.0, 1.0, size=(2, 3, 16, 16, 3)).astype(np.float32)
+    agg_partial = load_vggt_omega_aggregator(
+        ckpt,
+        precision="int8-backbone",
+        group_size=64,
+        fp32_prefixes=(
+            "aggregator.patch_embed.patch_embed.proj.weight",
+            "aggregator.patch_embed.blocks.0.mlp.fc2.weight",
+        ),
+    )
+    assert agg_partial.patch_proj_weight_ohwi.dtype == mx.float32
+    assert agg_partial.patch_proj_bias.dtype == mx.float32
+    assert isinstance(agg_partial.patch_blocks[0].fc2_weight, mx.array)
+    assert agg_partial.patch_blocks[0].fc2_weight.dtype == mx.float32
+    assert agg_partial.patch_blocks[0].fc2_bias is not None
+    assert agg_partial.patch_blocks[0].fc2_bias.dtype == mx.float32
+
+    probes = ("patch.0", "frame.3", "inter.3")
+    b2_full = agg_partial.forward(images_b2, frame_batch_size=None, probe_layers=probes)
+    b2_tiled = agg_partial.forward(images_b2, frame_batch_size=2, probe_layers=probes)
+    np.testing.assert_allclose(
+        np.asarray(b2_tiled.cached_tokens[3].astype(mx.float32)),
+        np.asarray(b2_full.cached_tokens[3].astype(mx.float32)),
+        atol=1e-4,
+    )
+    for key in probes:
+        assert b2_tiled.probe_attention_probs[key].shape == b2_full.probe_attention_probs[key].shape
+        np.testing.assert_allclose(
+            np.asarray(b2_tiled.probe_attention_probs[key]),
+            np.asarray(b2_full.probe_attention_probs[key]),
+            atol=1e-4,
+        )

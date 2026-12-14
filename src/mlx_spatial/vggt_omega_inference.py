@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -12,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 
 from .mlx_memory import clear_mlx_cache, mlx_memory_snapshot, reset_mlx_peak_memory
+from .torch_checkpoint import TorchZipCheckpoint, open_torch_zip_checkpoint
 from .vggt_omega_aggregator import (
     VggtOmegaAggregator,
     load_vggt_omega_aggregator,
@@ -21,11 +23,13 @@ from .vggt_omega_assets import (
     VggtOmegaCheckpointInspection,
     VggtOmegaModelConfig,
     inspect_vggt_omega_checkpoint,
+    validate_vggt_omega_assets,
 )
 from .vggt_omega_export import (
     export_vggt_omega_cameras_json,
     export_vggt_omega_point_cloud_ply,
     export_vggt_omega_scene_npz,
+    export_vggt_omega_trace_json,
 )
 from .vggt_omega_geometry import (
     build_point_confidence_mask,
@@ -75,13 +79,14 @@ class VggtOmegaPredictions:
     image_size_hw: tuple[int, int]
     patch_grid: tuple[int, int]
     pixel_center_offset: float
+    camera_and_register_tokens: np.ndarray | None = None
     probe_attention_probs: dict[str, np.ndarray] | None = None
     final_cached_tokens: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
 class VggtOmegaTrace:
-    """Timing, quantization, and unified-memory trace for one inference run."""
+    """Timing, mixed-precision, and unified-memory trace for one inference run."""
 
     precision: str
     group_size: int
@@ -93,6 +98,9 @@ class VggtOmegaTrace:
     stage_timings_s: dict[str, float]
     memory_snapshots: dict[str, dict[str, int | None]]
     model_config: dict[str, object]
+    exempt_prefixes: tuple[str, ...] = ()
+    fp32_prefixes: tuple[str, ...] = ()
+    exported_point_count: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -100,9 +108,12 @@ class VggtOmegaTrace:
             "group_size": self.group_size,
             "staged_unload": self.staged_unload,
             "quantized_tensor_count": self.quantized_tensor_count,
+            "exempt_prefixes": list(self.exempt_prefixes),
+            "fp32_prefixes": list(self.fp32_prefixes),
             "frame_count": self.frame_count,
             "processed_size_hw": list(self.processed_size_hw),
             "patch_grid": list(self.patch_grid),
+            "exported_point_count": self.exported_point_count,
             "stage_timings_s": dict(self.stage_timings_s),
             "memory_snapshots": dict(self.memory_snapshots),
             "model_config": dict(self.model_config),
@@ -124,8 +135,8 @@ class VggtOmegaInferencePipeline:
     """Reusable or staged-unload MLX inference pipeline for VGGT-Omega.
 
     Streams tensors straight from the official `.pt` checkpoint in RAM without writing
-    quantized shadow weights to SSD. Use `staged_unload=True` on lower-memory Macs or
-    during sequential calibration to release the aggregator before streaming the heads.
+    quantized shadow weights to SSD. Opens the ZIP archive once per cold load across
+    inspection, aggregator, camera head, and dense head.
     """
 
     def __init__(
@@ -135,6 +146,7 @@ class VggtOmegaInferencePipeline:
         precision: str = "bf16",
         group_size: int = 64,
         exempt_prefixes: Sequence[str] = (),
+        fp32_prefixes: Sequence[str] = (),
         staged_unload: bool = False,
         max_archive_bytes: int | None = 16 * 1024**3,
         max_tensor_bytes: int | None = 16 * 1024**3,
@@ -144,6 +156,7 @@ class VggtOmegaInferencePipeline:
             precision,
             group_size=group_size,
             exempt_prefixes=exempt_prefixes,
+            fp32_prefixes=fp32_prefixes,
         )
         self.staged_unload = bool(staged_unload)
         self.max_archive_bytes = max_archive_bytes
@@ -160,10 +173,14 @@ class VggtOmegaInferencePipeline:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.unload()
 
-    def inspect(self) -> VggtOmegaCheckpointInspection:
+    def inspect(
+        self,
+        *,
+        open_handle: TorchZipCheckpoint | None = None,
+    ) -> VggtOmegaCheckpointInspection:
         if self._inspection is None:
             self._inspection = inspect_vggt_omega_checkpoint(
-                self.source,
+                open_handle if open_handle is not None else self.source,
                 max_archive_bytes=self.max_archive_bytes,
                 max_tensor_bytes=self.max_tensor_bytes,
             )
@@ -185,12 +202,17 @@ class VggtOmegaInferencePipeline:
         mode: str = "balanced",
         stride: int = 1,
         max_frames: int | None = None,
+        exif_transpose: bool = True,
+        frame_batch_size: int | None = 16,
         frames_chunk_size: int = 8,
         pixel_center_offset: float = 0.5,
         output_dir: str | Path | None = None,
         export_npz: bool = True,
         export_ply: bool = True,
         conf_percentile: float = 20.0,
+        min_conf: float | None = None,
+        max_depth: float | None = None,
+        edge_rtol: float | None = 0.03,
         max_points: int | None = 500_000,
         probe_layers: Collection[str] | None = None,
         probe_max_queries: int = 32,
@@ -201,26 +223,32 @@ class VggtOmegaInferencePipeline:
 
         if frames_chunk_size <= 0:
             raise ValueError(f"frames_chunk_size must be positive, got {frames_chunk_size}")
+        if frame_batch_size is not None and frame_batch_size <= 0:
+            raise ValueError(f"frame_batch_size must be positive when set, got {frame_batch_size}")
         if not math.isfinite(pixel_center_offset):
             raise ValueError(f"pixel_center_offset must be finite, got {pixel_center_offset}")
-        if output_dir is not None and export_ply:
-            if not (0.0 <= conf_percentile < 100.0):
-                raise ValueError(f"conf_percentile must be in [0, 100), got {conf_percentile}")
-            if max_points is not None and max_points <= 0:
-                raise ValueError(f"max_points must be positive when set, got {max_points}")
+        if not math.isfinite(conf_percentile) or not (0.0 <= conf_percentile < 100.0):
+            raise ValueError(f"conf_percentile must be finite and in [0, 100), got {conf_percentile}")
+        if max_points is not None and max_points <= 0:
+            raise ValueError(f"max_points must be positive when set, got {max_points}")
+        if edge_rtol is not None and (not math.isfinite(edge_rtol) or edge_rtol <= 0.0):
+            raise ValueError(f"edge_rtol must be finite and positive when set, got {edge_rtol}")
+        if max_depth is not None and (not math.isfinite(max_depth) or max_depth <= 0.0):
+            raise ValueError(f"max_depth must be finite and positive when set, got {max_depth}")
+        if min_conf is not None and not math.isfinite(min_conf):
+            raise ValueError(f"min_conf must be finite when set, got {min_conf}")
         if isinstance(inputs, VggtOmegaPreprocessedInput):
-            if inputs.images_nhwc.ndim != 4 or inputs.images_nhwc.shape[-1] != 3:
-                raise ValueError(
-                    f"preprocessed images_nhwc must have shape (S, H, W, 3), got {inputs.images_nhwc.shape}"
-                )
-            if inputs.valid_masks.shape != inputs.images_nhwc.shape[:3]:
-                raise ValueError(
-                    f"preprocessed valid_masks shape {inputs.valid_masks.shape} does not match "
-                    f"images spatial shape {inputs.images_nhwc.shape[:3]}"
-                )
+            _validate_preprocessed_input(inputs)
 
-        inspection = self.inspect()
-        if not inspection.ready or inspection.config is None:
+        needs_checkpoint_io = (
+            self._inspection is None
+            or self._aggregator is None
+            or self._camera_head is None
+            or self._dense_head is None
+        )
+        validation = validate_vggt_omega_assets(self.source)
+        if not validation.ready:
+            inspection = self.inspect()
             blk = inspection.blocker
             return VggtOmegaResult(
                 ready=False,
@@ -235,118 +263,189 @@ class VggtOmegaInferencePipeline:
                 artifacts={},
             )
 
-        config = inspection.config
-        checkpoint_path = inspection.validation.checkpoint_path
-        stage_timings_s: dict[str, float] = {}
-        memory_snapshots: dict[str, dict[str, int | None]] = {}
+        # Open the PyTorch ZIP checkpoint once per run when any module or header still needs I/O.
+        ckpt_ctx: AbstractContextManager[TorchZipCheckpoint | None] = nullcontext(None)
+        if needs_checkpoint_io:
+            try:
+                ckpt_ctx = open_torch_zip_checkpoint(
+                    validation.checkpoint_path,
+                    max_archive_bytes=self.max_archive_bytes,
+                    max_tensor_bytes=self.max_tensor_bytes,
+                )
+            except Exception as error:
+                return VggtOmegaResult(
+                    ready=False,
+                    blocker=VggtOmegaBlocker(
+                        stage="checkpoint",
+                        operation="open_torch_zip_checkpoint",
+                        reason=f"Failed to open VGGT-Omega checkpoint: {error}",
+                        metadata={"checkpoint_path": str(validation.checkpoint_path)},
+                    ),
+                    predictions=None,
+                    trace=None,
+                    artifacts={},
+                )
 
-        reset_mlx_peak_memory()
-        t_total_start = perf_counter()
+        with ckpt_ctx as open_handle:
+            inspection = self.inspect(open_handle=open_handle)
+            if not inspection.ready or inspection.config is None:
+                blk = inspection.blocker
+                return VggtOmegaResult(
+                    ready=False,
+                    blocker=VggtOmegaBlocker(
+                        stage=blk.stage if blk else "checkpoint",
+                        operation=blk.operation if blk else "inspect_vggt_omega_checkpoint",
+                        reason=blk.reason if blk else "VGGT-Omega checkpoint is not ready.",
+                        metadata=dict(blk.metadata) if blk else {},
+                    ),
+                    predictions=None,
+                    trace=None,
+                    artifacts={},
+                )
 
-        # Stage 1: Image discovery & preprocessing (CPU / NumPy)
-        t0 = perf_counter()
-        if isinstance(inputs, VggtOmegaPreprocessedInput):
-            preprocessed = inputs
-        else:
-            preprocessed = load_and_preprocess_vggt_omega_images(
-                inputs,
-                image_resolution=image_resolution,
-                mode=mode,
-                patch_size=config.patch_size,
-                stride=stride,
-                max_frames=max_frames,
+            config = inspection.config
+            stream_source: Path | TorchZipCheckpoint = (
+                open_handle if open_handle is not None else inspection.validation.checkpoint_path
             )
-        stage_timings_s["preprocess"] = perf_counter() - t0
+            stage_timings_s: dict[str, float] = {}
+            memory_snapshots: dict[str, dict[str, int | None]] = {}
 
-        # Stage 2 & Stage 3: Load & run Aggregator, CameraHead, and DenseHead.
-        quantized_count = 0
-        try:
+            reset_mlx_peak_memory()
+            t_total_start = perf_counter()
+
+            # Stage 1: Image discovery & streaming preprocessing (CPU / NumPy)
             t0 = perf_counter()
-            aggregator = self._ensure_aggregator(checkpoint_path, config)
-            stage_timings_s["load_aggregator"] = perf_counter() - t0
-            quantized_count += aggregator.quantized_tensor_count
-            memory_snapshots["after_load_aggregator"] = mlx_memory_snapshot().as_dict()
-
-            t0 = perf_counter()
-            agg_out = aggregator.forward(
-                preprocessed.images_nhwc,
-                probe_layers=probe_layers,
-                probe_max_queries=probe_max_queries,
-                eval_interval=eval_interval,
-            )
-            cached_tokens = agg_out.cached_tokens
-            probe_probs_np: dict[str, np.ndarray] | None = None
-            if agg_out.probe_attention_probs:
-                probe_probs_np = {
-                    key: np.array(val.astype(mx.float32), copy=True)
-                    for key, val in agg_out.probe_attention_probs.items()
-                }
-            final_tokens_np: np.ndarray | None = None
-            if return_final_tokens:
-                last_idx = config.cached_layers[-1]
-                final_tokens_np = np.array(cached_tokens[last_idx].astype(mx.float32), copy=True)
-            stage_timings_s["aggregator"] = perf_counter() - t0
-            memory_snapshots["after_aggregator"] = mlx_memory_snapshot().as_dict()
-
-            if self.staged_unload:
-                self._aggregator = None
-                del aggregator
-            del agg_out
-            clear_mlx_cache()
-
-            # Stage 3a: Load & run CameraHead in float32 (release before DenseHead when staged_unload=True)
-            t0 = perf_counter()
-            camera_head = self._ensure_camera_head(checkpoint_path, config)
-            load_cam_s = perf_counter() - t0
-            quantized_count += camera_head.quantized_tensor_count
-            memory_snapshots["after_load_camera_head"] = mlx_memory_snapshot().as_dict()
-
-            t0 = perf_counter()
-            pose_enc_mx = camera_head.forward(cached_tokens, patch_token_start=config.patch_token_start)
-            mx.eval(pose_enc_mx)
-            pose_enc_np = np.array(pose_enc_mx.astype(mx.float32), copy=True)[0]
-            del pose_enc_mx
-            stage_timings_s["camera_head"] = perf_counter() - t0
-
-            if self.staged_unload:
-                self._camera_head = None
-                del camera_head
-                clear_mlx_cache()
-
-            # Stage 3b: Load & run DenseHead in float32
-            t0 = perf_counter()
-            dense_head = self._ensure_dense_head(checkpoint_path, config)
-            load_dense_s = perf_counter() - t0
-            stage_timings_s["load_heads"] = load_cam_s + load_dense_s
-            memory_snapshots["after_load_heads"] = mlx_memory_snapshot().as_dict()
-
-            t0 = perf_counter()
-            depth_mx, depth_conf_mx = dense_head.forward(
-                cached_tokens,
-                image_size_hw=preprocessed.processed_size,
-                patch_token_start=config.patch_token_start,
-                frames_chunk_size=frames_chunk_size,
-            )
-            mx.eval(depth_mx, depth_conf_mx)
-            depth_np = np.array(depth_mx.astype(mx.float32), copy=True)[0]
-            depth_conf_np = np.array(depth_conf_mx.astype(mx.float32), copy=True)[0]
-            del depth_mx, depth_conf_mx, cached_tokens
-            stage_timings_s["dense_head"] = perf_counter() - t0
-            memory_snapshots["after_heads"] = mlx_memory_snapshot().as_dict()
-
-            if self.staged_unload:
-                self._dense_head = None
-                del dense_head
-            clear_mlx_cache()
-            memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict()
-        except Exception:
-            if self.staged_unload:
-                self.unload()
+            if isinstance(inputs, VggtOmegaPreprocessedInput):
+                preprocessed = inputs
             else:
-                clear_mlx_cache()
-            raise
+                preprocessed = load_and_preprocess_vggt_omega_images(
+                    inputs,
+                    image_resolution=image_resolution,
+                    mode=mode,
+                    patch_size=config.patch_size,
+                    stride=stride,
+                    max_frames=max_frames,
+                    exif_transpose=exif_transpose,
+                )
+            stage_timings_s["preprocess"] = perf_counter() - t0
 
-        # Stage 4: Camera decoding & 3D world-point unprojection (CPU / NumPy)
+            # Stage 2 & Stage 3: Load & run Aggregator, CameraHead, and DenseHead.
+            quantized_count = 0
+            probe_probs_np: dict[str, np.ndarray] = {}
+            try:
+                t0 = perf_counter()
+                aggregator = self._ensure_aggregator(stream_source, config)
+                stage_timings_s["load_aggregator"] = perf_counter() - t0
+                quantized_count += aggregator.quantized_tensor_count
+                memory_snapshots["after_load_aggregator"] = mlx_memory_snapshot().as_dict(
+                    include_cache=True
+                )
+
+                t0 = perf_counter()
+                agg_out = aggregator.forward(
+                    preprocessed.images_nhwc,
+                    probe_layers=probe_layers,
+                    probe_max_queries=probe_max_queries,
+                    eval_interval=eval_interval,
+                    frame_batch_size=frame_batch_size,
+                )
+                cached_tokens = agg_out.cached_tokens
+                if agg_out.probe_attention_probs:
+                    for key, val in agg_out.probe_attention_probs.items():
+                        probe_probs_np[key] = np.array(val.astype(mx.float32), copy=True)
+                last_idx = config.cached_layers[-1]
+                cam_reg_tokens_np = np.array(
+                    cached_tokens[last_idx][:, :, : config.patch_token_start, :].astype(
+                        mx.float32
+                    ),
+                    copy=True,
+                )[0]
+                final_tokens_np: np.ndarray | None = None
+                if return_final_tokens:
+                    final_tokens_np = np.array(
+                        cached_tokens[last_idx].astype(mx.float32), copy=True
+                    )
+                stage_timings_s["aggregator"] = perf_counter() - t0
+                memory_snapshots["after_aggregator"] = mlx_memory_snapshot().as_dict(
+                    include_cache=True
+                )
+
+                if self.staged_unload:
+                    self._aggregator = None
+                    del aggregator
+                del agg_out
+                clear_mlx_cache()
+
+                # Stage 3a: Load & run CameraHead (release before DenseHead if staged_unload=True)
+                t0 = perf_counter()
+                camera_head = self._ensure_camera_head(stream_source, config)
+                load_cam_s = perf_counter() - t0
+                quantized_count += camera_head.quantized_tensor_count
+                memory_snapshots["after_load_camera_head"] = mlx_memory_snapshot().as_dict(
+                    include_cache=True
+                )
+
+                t0 = perf_counter()
+                cam_probe_sink: dict[str, mx.array] | None = {} if probe_layers else None
+                pose_enc_mx = camera_head.forward(
+                    cached_tokens,
+                    patch_token_start=config.patch_token_start,
+                    probe_layers=probe_layers,
+                    probe_max_queries=probe_max_queries,
+                    probe_sink=cam_probe_sink,
+                )
+                mx.eval(pose_enc_mx)
+                pose_enc_np = np.array(pose_enc_mx.astype(mx.float32), copy=True)[0]
+                if cam_probe_sink:
+                    for key, val in cam_probe_sink.items():
+                        probe_probs_np[key] = np.array(val.astype(mx.float32), copy=True)
+                del pose_enc_mx, cam_probe_sink
+                stage_timings_s["camera_head"] = perf_counter() - t0
+
+                if self.staged_unload:
+                    self._camera_head = None
+                    del camera_head
+                    clear_mlx_cache()
+
+                # Stage 3b: Load & run DenseHead in float32, streaming chunks straight to NumPy
+                t0 = perf_counter()
+                dense_head = self._ensure_dense_head(stream_source, config)
+                load_dense_s = perf_counter() - t0
+                stage_timings_s["load_heads"] = load_cam_s + load_dense_s
+                memory_snapshots["after_load_heads"] = mlx_memory_snapshot().as_dict(
+                    include_cache=True
+                )
+
+                t0 = perf_counter()
+                depth_batch, conf_batch = dense_head.forward_numpy(
+                    cached_tokens,
+                    image_size_hw=preprocessed.processed_size,
+                    patch_token_start=config.patch_token_start,
+                    frames_chunk_size=frames_chunk_size,
+                )
+                depth_np = depth_batch[0]
+                depth_conf_np = conf_batch[0]
+                del depth_batch, conf_batch, cached_tokens
+                stage_timings_s["dense_head"] = perf_counter() - t0
+                memory_snapshots["after_heads"] = mlx_memory_snapshot().as_dict(
+                    include_cache=True
+                )
+
+                if self.staged_unload:
+                    self._dense_head = None
+                    del dense_head
+                clear_mlx_cache()
+                memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict(
+                    include_cache=True
+                )
+            except Exception:
+                if self.staged_unload:
+                    self.unload()
+                else:
+                    clear_mlx_cache()
+                raise
+
+        # Stage 4: Camera decoding & BLAS 3D world-point unprojection (CPU / NumPy)
         t0 = perf_counter()
         extrinsics, intrinsics = encoding_to_camera(pose_enc_np, preprocessed.processed_size)
         world_points = unproject_depth_to_world_points(
@@ -370,12 +469,14 @@ class VggtOmegaInferencePipeline:
             image_size_hw=preprocessed.processed_size,
             patch_grid=preprocessed.patch_grid,
             pixel_center_offset=float(pixel_center_offset),
-            probe_attention_probs=probe_probs_np,
+            camera_and_register_tokens=cam_reg_tokens_np,
+            probe_attention_probs=probe_probs_np if probe_probs_np else None,
             final_cached_tokens=final_tokens_np,
         )
 
         # Stage 5: Optional disk export (strictly zero disk writes when output_dir is None)
         artifacts: dict[str, Path] = {}
+        exported_point_count: int | None = None
         if output_dir is not None:
             t0 = perf_counter()
             out_root = Path(output_dir)
@@ -391,6 +492,8 @@ class VggtOmegaInferencePipeline:
                 intrinsics=intrinsics,
                 precision=self.precision_spec.name,
                 pixel_center_offset=pixel_center_offset,
+                crop_boxes_xyxy=preprocessed.crop_boxes_xyxy,
+                pad_top_left_hw=preprocessed.pad_top_left_hw,
             )
             if export_npz:
                 artifacts["scene_npz"] = export_vggt_omega_scene_npz(
@@ -411,8 +514,11 @@ class VggtOmegaInferencePipeline:
                     depth_conf_np,
                     valid_masks=preprocessed.valid_masks,
                     conf_percentile=conf_percentile,
+                    min_conf=min_conf,
+                    max_depth=max_depth,
+                    edge_rtol=edge_rtol,
                 )
-                ply_path, _ = export_vggt_omega_point_cloud_ply(
+                ply_path, exported_point_count = export_vggt_omega_point_cloud_ply(
                     out_root / "points.ply",
                     world_points=world_points,
                     colors_rgb_float=preprocessed.images_nhwc,
@@ -434,7 +540,15 @@ class VggtOmegaInferencePipeline:
             stage_timings_s=stage_timings_s,
             memory_snapshots=memory_snapshots,
             model_config=config.as_dict(),
+            exempt_prefixes=self.precision_spec.exempt_prefixes,
+            fp32_prefixes=self.precision_spec.fp32_prefixes,
+            exported_point_count=exported_point_count,
         )
+        if output_dir is not None:
+            artifacts["trace_json"] = export_vggt_omega_trace_json(
+                Path(output_dir) / "trace.json", trace.as_dict()
+            )
+
         return VggtOmegaResult(
             ready=True,
             blocker=None,
@@ -445,12 +559,12 @@ class VggtOmegaInferencePipeline:
 
     def _ensure_aggregator(
         self,
-        checkpoint_path: Path,
+        stream_source: Path | TorchZipCheckpoint,
         config: VggtOmegaModelConfig,
     ) -> VggtOmegaAggregator:
         if self._aggregator is None:
             self._aggregator = load_vggt_omega_aggregator(
-                checkpoint_path,
+                stream_source,
                 config=config,
                 precision=self.precision_spec,
                 max_archive_bytes=self.max_archive_bytes,
@@ -460,12 +574,12 @@ class VggtOmegaInferencePipeline:
 
     def _ensure_camera_head(
         self,
-        checkpoint_path: Path,
+        stream_source: Path | TorchZipCheckpoint,
         config: VggtOmegaModelConfig,
     ) -> VggtOmegaCameraHead:
         if self._camera_head is None:
             self._camera_head = load_vggt_omega_camera_head(
-                checkpoint_path,
+                stream_source,
                 config=config,
                 precision=self.precision_spec,
                 max_archive_bytes=self.max_archive_bytes,
@@ -475,17 +589,52 @@ class VggtOmegaInferencePipeline:
 
     def _ensure_dense_head(
         self,
-        checkpoint_path: Path,
+        stream_source: Path | TorchZipCheckpoint,
         config: VggtOmegaModelConfig,
     ) -> VggtOmegaDenseHead:
         if self._dense_head is None:
             self._dense_head = load_vggt_omega_dense_head(
-                checkpoint_path,
+                stream_source,
                 config=config,
                 max_archive_bytes=self.max_archive_bytes,
                 max_tensor_bytes=self.max_tensor_bytes,
             )
         return self._dense_head
+
+
+def _validate_preprocessed_input(inputs: VggtOmegaPreprocessedInput) -> None:
+    if inputs.images_nhwc.ndim != 4 or inputs.images_nhwc.shape[-1] != 3:
+        raise ValueError(
+            f"preprocessed images_nhwc must have shape (S, H, W, 3), got {inputs.images_nhwc.shape}"
+        )
+    num_frames, height, width = inputs.images_nhwc.shape[:3]
+    if inputs.valid_masks.shape != (num_frames, height, width):
+        raise ValueError(
+            f"preprocessed valid_masks shape {inputs.valid_masks.shape} does not match "
+            f"images spatial shape {(num_frames, height, width)}"
+        )
+    if tuple(inputs.processed_size) != (height, width):
+        raise ValueError(
+            f"preprocessed processed_size {inputs.processed_size} does not match "
+            f"images spatial size {(height, width)}"
+        )
+    if len(inputs.image_paths) != num_frames:
+        raise ValueError(
+            f"preprocessed image_paths length ({len(inputs.image_paths)}) != frame count ({num_frames})"
+        )
+    if len(inputs.original_sizes) != num_frames or len(inputs.resized_sizes) != num_frames:
+        raise ValueError(
+            f"preprocessed original_sizes ({len(inputs.original_sizes)}) and resized_sizes "
+            f"({len(inputs.resized_sizes)}) must match frame count ({num_frames})"
+        )
+    if inputs.crop_boxes_xyxy and len(inputs.crop_boxes_xyxy) != num_frames:
+        raise ValueError(
+            f"preprocessed crop_boxes_xyxy length ({len(inputs.crop_boxes_xyxy)}) != frame count ({num_frames})"
+        )
+    if inputs.pad_top_left_hw and len(inputs.pad_top_left_hw) != num_frames:
+        raise ValueError(
+            f"preprocessed pad_top_left_hw length ({len(inputs.pad_top_left_hw)}) != frame count ({num_frames})"
+        )
 
 
 __all__ = [

@@ -32,6 +32,7 @@ def _write_test_images(directory, count: int = 3):
     return paths
 
 
+@pytest.mark.integration
 def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tmp_path):
     weights_dir = tmp_path / "weights"
     write_synthetic_vggt_omega_checkpoint(
@@ -60,6 +61,9 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert res_mem.predictions.depth.shape == (2, 32, 48, 1)
         assert res_mem.predictions.depth_conf.shape == (2, 32, 48)
         assert res_mem.predictions.world_points.shape == (2, 32, 48, 3)
+        assert res_mem.predictions.camera_and_register_tokens is not None
+        assert res_mem.predictions.camera_and_register_tokens.shape == (2, 4, 256)
+        assert "cache_bytes" in res_mem.trace.memory_snapshots["after_load_aggregator"]
         assert pipe._aggregator is None
         assert pipe._camera_head is None
         assert pipe._dense_head is None
@@ -78,10 +82,16 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert pipe._aggregator is not None
         assert pipe._camera_head is not None
         assert pipe._dense_head is not None
-        assert set(res_exp.artifacts) == {"cameras_json", "scene_npz", "points_ply"}
+        assert set(res_exp.artifacts) == {"cameras_json", "scene_npz", "points_ply", "trace_json"}
+        assert res_exp.trace is not None and res_exp.trace.exported_point_count == 500
         cam_payload = json.loads(res_exp.artifacts["cameras_json"].read_text(encoding="utf-8"))
         assert cam_payload["frame_count"] == 2
         assert cam_payload["precision"] == "int8-backbone"
+        assert "crop_box_xyxy" in cam_payload["frames"][0]
+        assert "pad_top_left_hw" in cam_payload["frames"][0]
+        assert "extrinsics_c2w_4x4" in cam_payload["frames"][0]
+        trace_payload = json.loads(res_exp.artifacts["trace_json"].read_text(encoding="utf-8"))
+        assert trace_payload["exported_point_count"] == 500
 
         with np.load(res_exp.artifacts["scene_npz"]) as bundle:
             assert bundle["depth"].shape == (2, 32, 48, 1)
@@ -108,7 +118,7 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
             export_ply=False,
         )
         assert res_reuse.ready
-        assert set(res_reuse.artifacts) == {"cameras_json"}
+        assert set(res_reuse.artifacts) == {"cameras_json", "trace_json"}
 
     # 3. Missing checkpoint blocker + max_archive_bytes propagation in inspect()
     missing_pipe = VggtOmegaInferencePipeline(tmp_path / "nonexistent")
@@ -149,7 +159,7 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
     assert err_pipe._camera_head is None
     assert err_pipe._dense_head is None
 
-    # 6. Sequential zero-SSD KLD calibration: reference_group_size=128 + exempt_prefixes
+    # 6. Sequential zero-SSD Calibration v2: camera probes, prefix/patch cos, fp32_prefixes
     report = calibrate_vggt_omega_quantization(
         img_dir,
         source=weights_dir,
@@ -163,21 +173,26 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
     assert len(report.entries) == 3
     assert report.entries[0].group_size == 64
     assert report.entries[0].attn_kld_mean == 0.0
+    assert report.entries[0].conf_mask_iou == 1.0
+    assert "camera.0" in report.entries[2].attn_kld_by_layer
+    assert "patch.1" in report.entries[2].attn_kld_by_layer
+    assert report.entries[2].attn_kld_by_layer["camera.0"] > 0.0
     # Candidate with gs=128 MUST actually run against gs=64 reference, not fake 0 error!
     assert report.entries[1].group_size == 128
     assert report.entries[1].attn_kld_mean > 0.0
 
-    exempt_report = calibrate_vggt_omega_quantization(
+    fp32_override_report = calibrate_vggt_omega_quantization(
         img_dir,
         source=weights_dir,
         reference_precision="fp32",
         candidates=(("int8-backbone", 64),),
-        exempt_prefixes=("aggregator.patch_embed.blocks.0.",),
+        fp32_prefixes=("aggregator.patch_embed.blocks.0.",),
         image_resolution=48,
         mode="max_size",
         max_frames=2,
     )
-    assert exempt_report.entries[0].quantized_tensor_count == 36  # 40 - 4 exempted
+    assert fp32_override_report.entries[0].quantized_tensor_count == 36  # 40 - 4 promoted to fp32
+    assert fp32_override_report.entries[0].fp32_prefixes == ("aggregator.patch_embed.blocks.0.",)
 
 
 def test_ply_edge_cases_and_calibration_nan_detection(tmp_path):
@@ -359,4 +374,86 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
         vggt_omega_main(["calibrate", str(img_dir), "--root", str(missing_root)])
         == 1
     )
+    # Corrupt non-ZIP checkpoint must return a structured blocker (not crash with BadZipFile),
+    # including via CLI reconstruct!
+    corrupt_dir = tmp_path / "corrupt_weights"
+    corrupt_dir.mkdir()
+    (corrupt_dir / VGGT_OMEGA_CHECKPOINT_FILENAME).write_bytes(b"definitely not a zip")
+    corrupt_res = VggtOmegaInferencePipeline(corrupt_dir).reconstruct(
+        img_dir, image_resolution=48, mode="max_size"
+    )
+    assert not corrupt_res.ready and corrupt_res.blocker is not None
+    assert corrupt_res.blocker.stage == "checkpoint"
+    assert vggt_omega_main(["reconstruct", str(img_dir), "--root", str(corrupt_dir)]) == 1
+
+    # CLI flags: --max-points 0 (unlimited), --no-edge-filter, --fp32-prefixes, --frame-batch-size 0,
+    # --group-sizes sweep + dedup, --resident, and invalid --max-points -1 / --group-sizes
+    assert (
+        vggt_omega_main(
+            [
+                "reconstruct",
+                str(img_dir),
+                "--root",
+                str(weights_dir),
+                "--precision",
+                "int8-trunk",
+                "--fp32-prefixes",
+                "aggregator.patch_embed.blocks.0.",
+                "--resolution",
+                "48",
+                "--mode",
+                "max_size",
+                "--frame-batch-size",
+                "0",
+                "--no-edge-filter",
+                "--no-exif-transpose",
+                "--max-points",
+                "0",
+                "--output-dir",
+                str(tmp_path / "cli_out"),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (
+        vggt_omega_main(
+            [
+                "calibrate",
+                str(img_dir),
+                "--root",
+                str(weights_dir),
+                "--reference",
+                "bf16",
+                "--precisions",
+                "bf16,bf16,int8-trunk",
+                "--group-sizes",
+                "64,64",
+                "--exempt-prefixes",
+                "camera_head.trunk.0.",
+                "--resident",
+                "--resolution",
+                "48",
+                "--mode",
+                "max_size",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    sweep_json = json.loads(capsys.readouterr().out)
+    assert len(sweep_json["entries"]) == 2
+    assert sweep_json["staged_unload"] is False
+    assert sweep_json["entries"][0]["exempt_prefixes"] == ["camera_head.trunk.0."]
+
+    assert (
+        vggt_omega_main(["reconstruct", str(img_dir), "--root", str(weights_dir), "--max-points", "-1"])
+        == 1
+    )
+    with pytest.raises(SystemExit):
+        vggt_omega_main(
+            ["calibrate", str(img_dir), "--root", str(weights_dir), "--group-sizes", "32"]
+        )
     capsys.readouterr()

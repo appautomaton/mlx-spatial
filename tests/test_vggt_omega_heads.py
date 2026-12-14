@@ -44,11 +44,24 @@ def test_camera_head_masks_k_bias_preserves_qv_bias_and_applies_fov_activation(t
     cam_k = load_vggt_omega_camera_head(ckpt_k, precision="bf16")
     cam_q = load_vggt_omega_camera_head(ckpt_q, precision="bf16")
     assert cam_a.quantized_tensor_count == 0
+    assert isinstance(cam_a.trunk[0].qkv_weight, mx.array)
+    assert cam_a.trunk[0].qkv_weight.dtype == mx.bfloat16
 
-    pose_a = cam_a.forward(agg_out.cached_tokens, patch_token_start=agg_out.patch_token_start)
+    cam_probes: dict[str, mx.array] = {}
+    pose_a = cam_a.forward(
+        agg_out.cached_tokens,
+        patch_token_start=agg_out.patch_token_start,
+        probe_layers=("camera.0", "camera.1"),
+        probe_sink=cam_probes,
+    )
     pose_k = cam_k.forward(agg_out.cached_tokens, patch_token_start=agg_out.patch_token_start)
     pose_q = cam_q.forward(agg_out.cached_tokens, patch_token_start=agg_out.patch_token_start)
     mx.eval(pose_a, pose_k, pose_q)
+    assert set(cam_probes) == {"camera.0", "camera.1"}
+    for probs in cam_probes.values():
+        p_np = np.asarray(probs)
+        assert np.all(np.isfinite(p_np))
+        np.testing.assert_allclose(p_np.sum(axis=-1), 1.0, atol=1e-5)
 
     arr_a = np.asarray(pose_a)
     arr_k = np.asarray(pose_k)
@@ -117,8 +130,14 @@ def test_dense_head_outputs_positive_fp32_depth_conf_and_matches_across_chunk_si
     np.testing.assert_allclose(d_all, d_chk, atol=1e-5)
     np.testing.assert_allclose(c_all, c_chk, atol=1e-5)
 
-    # frames_chunk_size=1 and batch_size=2 parity
+    # frames_chunk_size=1, forward_numpy streaming, and batch_size=2 parity
     depth_c1, conf_c1 = dense.forward(
+        agg_out.cached_tokens,
+        image_size_hw=(32, 48),
+        patch_token_start=agg_out.patch_token_start,
+        frames_chunk_size=1,
+    )
+    depth_np_stream, conf_np_stream = dense.forward_numpy(
         agg_out.cached_tokens,
         image_size_hw=(32, 48),
         patch_token_start=agg_out.patch_token_start,
@@ -126,6 +145,8 @@ def test_dense_head_outputs_positive_fp32_depth_conf_and_matches_across_chunk_si
     )
     np.testing.assert_allclose(np.asarray(depth_c1), d_all, atol=1e-5)
     np.testing.assert_allclose(np.asarray(conf_c1), c_all, atol=1e-5)
+    np.testing.assert_allclose(depth_np_stream, d_all, atol=1e-5)
+    np.testing.assert_allclose(conf_np_stream, c_all, atol=1e-5)
 
     batched_imgs = rng.uniform(0.0, 1.0, size=(2, 2, 32, 32, 3)).astype(np.float32)
     b_out = agg.forward(batched_imgs)
