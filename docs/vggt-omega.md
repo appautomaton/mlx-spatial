@@ -17,17 +17,30 @@ uv run mlx-spatial-vggt-omega inspect
 ## Architecture Summary
 
 1. **Streaming Torch-Free Loader (`torch_checkpoint.py`):** `open_torch_zip_checkpoint` parses `data.pkl` once per run and reads uncompressed (`ZIP_STORED`) tensor storages via `os.pread` (bypassing `ZipExtFile` / `zlib.crc32` with zero `mmap` lifetime risk), supporting `FloatStorage`, `HalfStorage`, `BFloat16Storage`, and integer/bool storages. Tensors are cast or quantized on the fly and materialized in 16-tensor `mx.eval()` batches followed by `clear_mlx_cache()`.
-2. **DINOv3 Patch Stem + Alternating Aggregator (`vggt_omega_aggregator.py`):**
+2. **DINOv3 Patch Stem + Alternating Aggregator + Custom Metal Kernels (`vggt_omega_aggregator.py`, `vggt_omega_metal.py`, `vggt_omega_layers.py`):**
    - `Conv2d(3 -> 1024, k=16, s=16)` in NHWC followed by 24 DINOv3 blocks with 2D RoPE (`normalize_coords="max"`, `float32` `periods`) and 5 prefix tokens (`cls` + 4 storage tokens).
    - 24 alternating `frame_blocks` (QK-norm in `float32` before 2D RoPE, 17 prefix tokens) and `inter_frame_blocks` (no RoPE, register-only bypass at layers `2, 6, 9, 14, 20`, global attention on the remaining 19 layers).
-   - Frame-independent `patch_embed` and `frame_blocks` automatically tile across `frame_batch_size` (default `16`) so stem activation memory stays $O(1)$ on long sequences.
+   - Compile-once custom Metal kernel `mlx_spatial_vggt_omega_qkv_prep_d64` fuses `qkv` Q/K gather, register-resident `fp32` `simd_sum` QK-LayerNorm, and prefix-skipping 2D RoPE directly across all 72 `head_dim=64` aggregator blocks while keeping `V` as a zero-copy strided view (delivering `6.0x–8.9x` op speedup and `-256 MB` lower aggregator peak VRAM, with transparent pure-MLX fallback on CPU or `head_dim != 64`).
+   - Global SDPA engages query chunking (`VGGT_OMEGA_QUERY_CHUNK_THRESHOLD = 65536`) automatically on unwindowed `S >= 64` runs so macOS IOGPU command buffers stay within watchdog limits.
+   - Frame-independent `patch_embed` and `frame_blocks` automatically tile across `frame_batch_size` (default `16`) so stem activation memory stays $O(1)$ on long sequences. `encode_patches` + `forward_from_patches` allow sliding-window runs to execute DINOv3 once globally over all `S` frames.
    - `LinearKMaskedBias` folds `bias * bias_mask` once at load time (zeroing aggregator `qkv` biases and masking the `K` slice in `camera_head.trunk`).
    - Residual streams accumulate in `float32`, while attention and matmuls run in `bfloat16` or INT8 affine `quantized_matmul` directly through `mx.fast.scaled_dot_product_attention`. Cached layers `(4, 11, 17, 23)` are stored in `bfloat16` (matching `fp32` cache accuracy within `0.001°` rotation error while halving cache RAM).
 3. **Heads, Geometry & Export (`vggt_omega_heads.py`, `vggt_omega_geometry.py`, `vggt_omega_export.py`, `vggt_omega_scene_glb.py`, `vggt_omega_colmap.py`):**
    - `CameraHead`: 4 cross-frame attention blocks over the 17 camera/register tokens (`bfloat16` under `bf16`/`int8-backbone`, INT8 NAX under `int8-trunk`, `float32` under `fp32`) with `float32` norms and `camera_branch` predicting 9D `[tx, ty, tz, qx, qy, qz, qw, fov_h, fov_w]` (`ReLU(fov) + 0.01`).
-   - `DenseHead`: pure NHWC `float32` DPT head with per-run cached UV sinusoidal positional embeddings (`ratio=0.1`), separable 1D bilinear interpolation (`align_corners=True`), `pixel_shuffle(4)`, `exp` depth, and `1 + exp` confidence, streaming chunks directly into pre-allocated NumPy outputs.
+   - `DenseHead`: pure NHWC `float32` DPT head using compile-once single-pass Metal `mlx_spatial_vggt_omega_bilinear_nhwc` (`10x–15x` faster than 2-pass gather/lerp, saving `840 MB` of transient intermediates per 8 frames), per-run cached UV sinusoidal positional embeddings (`ratio=0.1`), `pixel_shuffle(4)`, `exp` depth, and `1 + exp` confidence, streaming chunks (`frames_chunk_size=2` by default, cutting end-to-end peak VRAM by `2.3 GiB`) directly into pre-allocated NumPy outputs.
    - Geometry uses BLAS batched unprojection (defaulting to COLMAP `pixel_center_offset=0.5`, pass `--pixel-center-offset 0.0` for verbatim `demo_gradio.py` indices), `w >= 0` canonical quaternions, exact processed-to-original intrinsics remapping, and default 3x3 relative depth-discontinuity ("flying pixel") filtering (`--edge-rtol 0.03`).
-   - Exporting runs single-pass point selection once per run and writes `cameras.json` (with `extrinsics_w2c_3x4`, `extrinsics_c2w_4x4`, `crop_box_xyxy`, and `pad_top_left_hw`), `scene.npz`, index-first stratified binary colored `points.ply`, zero-dependency glTF 2.0 `scene.glb` (enabled by default, disable via `--no-glb`), optional COLMAP sparse output under `colmap/sparse/0/` (`--export-colmap`), and `trace.json`.
+   - Exporting runs single-pass point selection once per run and writes `cameras.json` (with `extrinsics_w2c_3x4`, `extrinsics_c2w_4x4`, `crop_box_xyxy`, `pad_top_left_hw`, and video timestamps when applicable), `scene.npz`, index-first stratified binary colored `points.ply`, zero-dependency glTF 2.0 `scene.glb` (enabled by default, disable via `--no-glb`), optional COLMAP sparse output under `colmap/sparse/0/` (`--export-colmap`), and `trace.json`.
+
+## Zero-SSD Video Ingestion & Long-Sequence Sliding-Window Sim(3) (`S=64..256+`)
+
+- **Direct Video Input (`vggt_omega_video.py`):**
+  - Pass a single `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, or `.m4v` file directly to `reconstruct` or `calibrate`.
+  - Streams raw `rgb24` frames directly from `ffmpeg` into a single O(1) reusable RAM buffer (never writing extracted PNGs to SSD), probes `Display Matrix` rotation via `ffprobe` for exact portrait phone orientation (`-autorotate` when `exif_transpose=True`, `-noautorotate` when `--no-exif-transpose`), and applies Pillow bicubic patch-aligned resizing matching image ingestion bit for bit.
+  - Sampling flags: `--video-fps`, `--stride`, `--max-frames`, `--start-sec`, `--end-sec`. When `ffmpeg`/`ffprobe` is missing, `reconstruct` returns a structured `VggtOmegaBlocker(stage="video")` before touching checkpoints.
+- **Overlapping Sliding-Window `Sim(3)` Stitching (`vggt_omega_stitch.py`):**
+  - Global attention on Apple M5 Max hits the SLC working-set cliff above `S=32` (`2.52x` SDPA slowdown at `S=40`). For long sequences (`S >= 48`), enable `--window-size 24` (with automatic `--window-overlap 6`, or override explicitly).
+  - Runs frame-independent DINOv3 `patch_embed` once across all `S` frames, then runs alternating attention + heads per full-size overlapping window while keeping weights resident until all windows finish.
+  - Aligns each consecutive window onto the global canvas via log-compressed confidence-weighted Umeyama `Sim(3)` + Huber/Tukey IRLS (`float64`) with deterministic 2-tier camera fallback (`camera_sim3` -> `camera_se3_scale`), per-frame interior midpoint handoff (zero depth ghosting and zero COLMAP reprojection bias), and per-window alignment metrics logged in `trace.json`.
 
 ## Scene GLB & COLMAP Export
 
@@ -43,6 +56,14 @@ When `--output-dir` is passed, `mlx-spatial-vggt-omega reconstruct` writes two d
     - `cameras.txt`: 1-indexed `PINHOLE` cameras remapped to `--colmap-space original` (default, inverting center-padding, bicubic patch-16 resizing, and aspect cropping back to each frame's post-EXIF original `(H, W)`) or `--colmap-space processed` (matching the padded `processed_size` canvas). Both modes compensate `pixel_center_offset` (`0.5` or `0.0`) exactly into COLMAP's `+0.5` pixel-center convention.
     - `images.txt`: 1-indexed OpenCV camera-from-world extrinsics with scalar-first `QW QX QY QZ` unit quaternions, collision-free POSIX relative names, and the required blank `POINTS2D[]` line per image.
     - `points3D.txt` and `points3D.ply`: the exact same filtered point cloud (`points3D.ply` includes zero `nx, ny, nz` float normals at 27 bytes/point for official 3DGS `fetchPly()` compatibility).
+    - **Materializing PNGs from video for 3DGS / Brush / Nerfstudio:** Zero-SSD video mode intentionally skips writing PNG frames while naming cameras `frame_000000.png .. frame_NNNNNN.png` (0-indexed) in `images.txt`. Because `ffmpeg`'s `%06d` output defaults to `-start_number 1`, pass `-start_number 0` with the exact same sampling flags (`-autorotate` / `-noautorotate`, `-ss`, `-t`, `-vf`, `-fps_mode passthrough`, `-frames:v`) to avoid a 1-frame pose shift:
+
+      ```bash
+      mkdir -p outputs/vggt-omega/video_demo/colmap/images
+      ffmpeg -autorotate -i path/to/clip.mov \
+        -vf "fps=2.0" -fps_mode passthrough -frames:v 128 \
+        -start_number 0 outputs/vggt-omega/video_demo/colmap/images/frame_%06d.png
+      ```
 
 ## Runtime Mixed Precision & In-RAM INT8 Calibration
 
@@ -69,7 +90,9 @@ Measured on `weights/vggt-omega/vggt_omega_1b_512.pt` at 512px (`balanced` mode,
 | `small-room` 4 views | `int8-trunk` | 0.0557 (`0.516` / `0.0038`) | 0.99989 / 0.9782 | 0.9846 | 0.156 | 0.00980 | 99.99% | 0.0228 | 0.9992 | 2.86 GB |
 | `small-room` 4 views | `int8-trunk` + `fp32(patch.0+1)` | 0.0198 (`0.117` / `0.0030`) | 0.99988 / 0.9820 | 0.9825 | 0.146 | 0.00516 | 99.99% | 0.0195 | 0.9992 | 2.86 GB |
 
-On 16 views (`small-room-16`, `416x624`) with `int8-trunk` (`staged_unload=True`), full cold end-to-end reconstruction plus `cameras.json`, `scene.npz`, 500K `depth_edge`-filtered binary `points.ply`, and `trace.json` runs in `7.42s` (`0.57s` total cold `.pt` load + INT8 quantization, `5.84s` aggregator, `0.36s` DPT, `0.055s` BLAS unproject, `0.245s` full export) at `4.30 GB` peak MLX memory.
+On 16 views (`small-room-16`, `416x624`) with `int8-trunk` (`staged_unload=True`, custom Metal kernels, and default `frames_chunk_size=2`), full cold end-to-end reconstruction plus `cameras.json`, `scene.npz`, 500K `depth_edge`-filtered binary `points.ply`, `scene.glb`, and `trace.json` runs in `5.92s` (`0.68s` cold `.pt` load + INT8 quantization, `4.40s` aggregator, `0.22s` DPT, `0.039s` BLAS unproject, `0.24s` full 5-file export) at `2.33 GB` peak MLX memory (down from `7.42s` and `4.30 GB` before Metal fusion and `frames_chunk_size=2`).
+
+On a 64-frame real `Small_Room` MP4 (`416x624`, `int8-trunk`, `--window-size 24 --window-overlap 6`, `staged_unload=True`), zero-SSD streaming video decode (`0.46s`), one global `patch_embed` (`3.54s`), 4 overlapping windows with 3 `Sim(3)` alignments (`0.51s`, zero fallbacks, `0.924–1.000` inliers), 500K-point `scene.glb` (`72.2 ms`), and 64-view `colmap/sparse/0/` (`0.00015 px` max original-space reprojection error) complete in `31.98s` at `3.54 GB` peak MLX memory.
 
 ## CLI Usage
 
@@ -86,6 +109,18 @@ uv run mlx-spatial-vggt-omega reconstruct path/to/frames \
   --export-colmap \
   --colmap-space original \
   --output-dir outputs/vggt-omega/demo
+
+# Long video reconstruction (zero-SSD ffmpeg pipe + sliding-window Sim(3) stitching)
+uv run mlx-spatial-vggt-omega reconstruct path/to/clip.mov \
+  --video-fps 2.0 \
+  --max-frames 128 \
+  --window-size 24 \
+  --window-overlap 6 \
+  --precision int8-trunk \
+  --staged-unload \
+  --align-to-frame0 \
+  --export-colmap \
+  --output-dir outputs/vggt-omega/video_demo
 
 # Run in-RAM Calibration v2 across precisions and group sizes
 uv run mlx-spatial-vggt-omega calibrate path/to/frames \

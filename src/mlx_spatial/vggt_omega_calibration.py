@@ -18,6 +18,10 @@ from .vggt_omega_preprocess import (
     load_and_preprocess_vggt_omega_images,
 )
 from .vggt_omega_quant import resolve_vggt_omega_precision
+from .vggt_omega_video import (
+    load_and_preprocess_vggt_omega_video,
+    resolve_vggt_omega_input_source,
+)
 
 VGGT_OMEGA_DEFAULT_PROBE_LAYERS = (
     "patch.0",
@@ -396,9 +400,12 @@ def calibrate_vggt_omega_quantization(
     mode: str = "balanced",
     stride: int = 1,
     max_frames: int | None = 4,
+    video_fps: float | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
     exif_transpose: bool = True,
     frame_batch_size: int | None = 16,
-    frames_chunk_size: int = 8,
+    frames_chunk_size: int = 2,
     pixel_center_offset: float = 0.5,
     probe_layers: Sequence[str] | None = None,
     probe_max_queries: int = 32,
@@ -435,17 +442,39 @@ def calibrate_vggt_omega_quantization(
         config = insp.config
 
         if isinstance(inputs, VggtOmegaPreprocessedInput):
+            if any(arg is not None for arg in (video_fps, start_sec, end_sec)):
+                raise ValueError("video_fps, start_sec, and end_sec are only valid for video file inputs")
             preprocessed = inputs
         else:
-            preprocessed = load_and_preprocess_vggt_omega_images(
-                inputs,
-                image_resolution=image_resolution,
-                mode=mode,
-                patch_size=config.patch_size,
-                stride=stride,
-                max_frames=max_frames,
-                exif_transpose=exif_transpose,
-            )
+            input_kind, video_path = resolve_vggt_omega_input_source(inputs)
+            if input_kind == "video":
+                assert video_path is not None
+                preprocessed = load_and_preprocess_vggt_omega_video(
+                    video_path,
+                    image_resolution=image_resolution,
+                    mode=mode,
+                    patch_size=config.patch_size,
+                    video_fps=video_fps,
+                    stride=stride,
+                    max_frames=max_frames,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    exif_transpose=exif_transpose,
+                )
+            else:
+                if any(arg is not None for arg in (video_fps, start_sec, end_sec)):
+                    raise ValueError(
+                        "video_fps, start_sec, and end_sec are only valid for video file inputs"
+                    )
+                preprocessed = load_and_preprocess_vggt_omega_images(
+                    inputs,
+                    image_resolution=image_resolution,
+                    mode=mode,
+                    patch_size=config.patch_size,
+                    stride=stride,
+                    max_frames=max_frames,
+                    exif_transpose=exif_transpose,
+                )
 
         resolved_probes = (
             tuple(probe_layers)

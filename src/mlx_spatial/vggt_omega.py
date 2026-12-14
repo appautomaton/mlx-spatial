@@ -25,6 +25,10 @@ from .vggt_omega_preprocess import (
     VGGT_OMEGA_RESIZE_MODES,
 )
 from .vggt_omega_quant import VGGT_OMEGA_PRECISIONS, VGGT_OMEGA_VALID_GROUP_SIZES
+from .vggt_omega_stitch import (
+    VGGT_OMEGA_RECOMMENDED_WINDOW_OVERLAP,
+    VGGT_OMEGA_RECOMMENDED_WINDOW_SIZE,
+)
 
 
 def _parse_csv_prefixes(raw: str | None) -> tuple[str, ...]:
@@ -60,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         "reconstruct",
         help="Run multi-view camera pose, depth, and world-point reconstruction.",
     )
-    p_rec.add_argument("inputs", nargs="+", help="Image file(s) or directory of images.")
+    p_rec.add_argument("inputs", nargs="+", help="Image file(s), image directory, or a single video file.")
     p_rec.add_argument("--root", default=VGGT_OMEGA_DEFAULT_ROOT)
     p_rec.add_argument(
         "--output-dir",
@@ -83,14 +87,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--mode", default="balanced", choices=VGGT_OMEGA_RESIZE_MODES)
     p_rec.add_argument("--stride", type=int, default=1)
     p_rec.add_argument("--max-frames", type=int, default=None)
+    p_rec.add_argument(
+        "--video-fps",
+        type=float,
+        default=None,
+        help="Target sampling rate (frames/sec) when input is a video file.",
+    )
+    p_rec.add_argument(
+        "--start-sec",
+        type=float,
+        default=None,
+        help="Start timestamp in seconds when input is a video file.",
+    )
+    p_rec.add_argument(
+        "--end-sec",
+        type=float,
+        default=None,
+        help="End timestamp in seconds when input is a video file.",
+    )
     p_rec.add_argument("--no-exif-transpose", action="store_true")
+    p_rec.add_argument(
+        "--window-size",
+        type=int,
+        default=None,
+        help=(
+            "Enable overlapping sliding-window Sim(3) reconstruction "
+            f"(recommended {VGGT_OMEGA_RECOMMENDED_WINDOW_SIZE} for S >= 48)."
+        ),
+    )
+    p_rec.add_argument(
+        "--window-overlap",
+        type=int,
+        default=None,
+        help=(
+            "Overlap frames between consecutive windows "
+            f"(recommended {VGGT_OMEGA_RECOMMENDED_WINDOW_OVERLAP} at window-size "
+            f"{VGGT_OMEGA_RECOMMENDED_WINDOW_SIZE}; defaults to clamp(window_size // 4, 2, window_size - 1))."
+        ),
+    )
     p_rec.add_argument(
         "--frame-batch-size",
         type=int,
         default=16,
         help="Frame tile size for stem and frame attention (pass 0 to disable tiling).",
     )
-    p_rec.add_argument("--frames-chunk-size", type=int, default=8)
+    p_rec.add_argument("--frames-chunk-size", type=int, default=2)
     p_rec.add_argument("--pixel-center-offset", type=float, default=0.5)
     p_rec.add_argument("--conf-percentile", type=float, default=20.0)
     p_rec.add_argument("--min-conf", type=float, default=None)
@@ -135,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
         "calibrate",
         help="Measure zero-SSD in-RAM KLD and 3D geometry parity across precision modes.",
     )
-    p_cal.add_argument("inputs", nargs="+", help="Image file(s) or directory of images.")
+    p_cal.add_argument("inputs", nargs="+", help="Image file(s), image directory, or a single video file.")
     p_cal.add_argument("--root", default=VGGT_OMEGA_DEFAULT_ROOT)
     p_cal.add_argument("--reference", default="bf16", choices=VGGT_OMEGA_PRECISIONS)
     p_cal.add_argument(
@@ -160,6 +201,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--mode", default="balanced", choices=VGGT_OMEGA_RESIZE_MODES)
     p_cal.add_argument("--stride", type=int, default=1)
     p_cal.add_argument("--max-frames", type=int, default=4)
+    p_cal.add_argument("--video-fps", type=float, default=None)
+    p_cal.add_argument("--start-sec", type=float, default=None)
+    p_cal.add_argument("--end-sec", type=float, default=None)
     p_cal.add_argument("--no-exif-transpose", action="store_true")
     p_cal.add_argument(
         "--frame-batch-size",
@@ -167,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=16,
         help="Frame tile size for stem and frame attention (pass 0 to disable tiling).",
     )
-    p_cal.add_argument("--frames-chunk-size", type=int, default=8)
+    p_cal.add_argument("--frames-chunk-size", type=int, default=2)
     p_cal.add_argument("--pixel-center-offset", type=float, default=0.5)
     p_cal.add_argument("--json", action="store_true", dest="as_json")
 
@@ -242,7 +286,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mode=args.mode,
                     stride=args.stride,
                     max_frames=args.max_frames,
+                    video_fps=args.video_fps,
+                    start_sec=args.start_sec,
+                    end_sec=args.end_sec,
                     exif_transpose=not args.no_exif_transpose,
+                    window_size=args.window_size,
+                    window_overlap=args.window_overlap,
                     frame_batch_size=frame_batch_size,
                     frames_chunk_size=args.frames_chunk_size,
                     pixel_center_offset=args.pixel_center_offset,
@@ -342,6 +391,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mode=args.mode,
                 stride=args.stride,
                 max_frames=args.max_frames,
+                video_fps=args.video_fps,
+                start_sec=args.start_sec,
+                end_sec=args.end_sec,
                 exif_transpose=not args.no_exif_transpose,
                 frame_batch_size=frame_batch_size,
                 frames_chunk_size=args.frames_chunk_size,

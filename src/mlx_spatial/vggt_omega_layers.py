@@ -9,6 +9,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from .vggt_omega_metal import (
+    VGGT_OMEGA_METAL_QKV_HEAD_DIM,
+    fused_bilinear_resize_nhwc,
+    fused_qkv_prep_d64,
+)
 from .vggt_omega_quant import LinearWeight, vggt_omega_linear
 
 VGGT_OMEGA_LAYER_NORM_EPS = 1e-5
@@ -193,6 +198,8 @@ def _scaled_dot_product_attention(
     seq_len = int(q.shape[2])
     if query_chunk_threshold is None or seq_len <= query_chunk_threshold:
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+    if query_chunk_size <= 0:
+        raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
     chunks: list[mx.array] = []
     for start in range(0, seq_len, query_chunk_size):
         end = min(seq_len, start + query_chunk_size)
@@ -241,8 +248,7 @@ def run_attention_block(
         output_dtype=attn_dtype,
     )
     qkv = qkv.reshape(batch_size, seq_len, 3, num_heads, head_dim)
-    q = mx.transpose(qkv[:, :, 0, :, :], (0, 2, 1, 3))
-    k = mx.transpose(qkv[:, :, 1, :, :], (0, 2, 1, 3))
+    # Keep V as a zero-copy strided view; steel_attention reads it faster than copying.
     v = mx.transpose(qkv[:, :, 2, :, :], (0, 2, 1, 3))
 
     qk_norm_fields = (
@@ -252,28 +258,47 @@ def run_attention_block(
         block.k_norm_bias,
     )
     has_any_qk_norm = any(field is not None for field in qk_norm_fields)
-    if has_any_qk_norm:
-        if any(field is None for field in qk_norm_fields):
-            raise ValueError("QK-norm requires q_norm_weight, q_norm_bias, k_norm_weight, and k_norm_bias")
-        q_norm_w, q_norm_b, k_norm_w, k_norm_b = qk_norm_fields
-        if rope_sin_cos is not None:
-            q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
-            k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
-            q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
-            k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
-            q_f, k_f = apply_2d_rope_with_prefix_skip(q_f, k_f, rope_sin_cos[0], rope_sin_cos[1])
-            q = q_f.astype(attn_dtype) if attn_dtype != mx.float32 else q_f
-            k = k_f.astype(attn_dtype) if attn_dtype != mx.float32 else k_f
-        else:
-            # Normalize and downcast q before upcasting k to halve fp32 peak on long global sequences.
-            q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
-            q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
-            q = q_f.astype(attn_dtype) if attn_dtype != mx.float32 else q_f
-            k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
-            k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
-            k = k_f.astype(attn_dtype) if attn_dtype != mx.float32 else k_f
-    elif rope_sin_cos is not None:
-        q, k = apply_2d_rope_with_prefix_skip(q, k, rope_sin_cos[0], rope_sin_cos[1])
+    if has_any_qk_norm and any(field is None for field in qk_norm_fields):
+        raise ValueError("QK-norm requires q_norm_weight, q_norm_bias, k_norm_weight, and k_norm_bias")
+
+    fused_qk: tuple[mx.array, mx.array] | None = None
+    if (has_any_qk_norm or rope_sin_cos is not None) and head_dim == VGGT_OMEGA_METAL_QKV_HEAD_DIM:
+        fused_qk = fused_qkv_prep_d64(
+            qkv,
+            out_dtype=attn_dtype,
+            q_norm_weight=block.q_norm_weight,
+            q_norm_bias=block.q_norm_bias,
+            k_norm_weight=block.k_norm_weight,
+            k_norm_bias=block.k_norm_bias,
+            rope_sin_cos=rope_sin_cos,
+            eps=VGGT_OMEGA_LAYER_NORM_EPS,
+        )
+
+    if fused_qk is not None:
+        q, k = fused_qk
+    else:
+        q = mx.transpose(qkv[:, :, 0, :, :], (0, 2, 1, 3))
+        k = mx.transpose(qkv[:, :, 1, :, :], (0, 2, 1, 3))
+        if has_any_qk_norm:
+            q_norm_w, q_norm_b, k_norm_w, k_norm_b = qk_norm_fields
+            if rope_sin_cos is not None:
+                q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
+                k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
+                q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
+                k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
+                q_f, k_f = apply_2d_rope_with_prefix_skip(q_f, k_f, rope_sin_cos[0], rope_sin_cos[1])
+                q = q_f.astype(attn_dtype) if attn_dtype != mx.float32 else q_f
+                k = k_f.astype(attn_dtype) if attn_dtype != mx.float32 else k_f
+            else:
+                # Normalize and downcast q before upcasting k to halve fp32 peak on long global sequences.
+                q_f = q.astype(mx.float32) if q.dtype != mx.float32 else q
+                q_f = fast_layer_norm(q_f, q_norm_w, q_norm_b)  # type: ignore[arg-type]
+                q = q_f.astype(attn_dtype) if attn_dtype != mx.float32 else q_f
+                k_f = k.astype(mx.float32) if k.dtype != mx.float32 else k
+                k_f = fast_layer_norm(k_f, k_norm_w, k_norm_b)  # type: ignore[arg-type]
+                k = k_f.astype(attn_dtype) if attn_dtype != mx.float32 else k_f
+        elif rope_sin_cos is not None:
+            q, k = apply_2d_rope_with_prefix_skip(q, k, rope_sin_cos[0], rope_sin_cos[1])
 
     if probe_sink is not None and probe_name is not None:
         q_sel = mx.take(q, probe_query_indices, axis=2) if probe_query_indices is not None else q
@@ -282,7 +307,13 @@ def run_attention_block(
         logits = mx.matmul(q_probe, mx.swapaxes(k_probe, -1, -2)) * scale
         probe_sink[probe_name] = mx.softmax(logits, axis=-1)
 
-    attn = _scaled_dot_product_attention(q, k, v, scale=scale)
+    attn = _scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        scale=scale,
+        query_chunk_threshold=VGGT_OMEGA_QUERY_CHUNK_THRESHOLD,
+    )
     attn = mx.transpose(attn, (0, 2, 1, 3)).reshape(batch_size, seq_len, embed_dim)
     attn_proj = vggt_omega_linear(
         attn,
@@ -312,6 +343,22 @@ def run_attention_block(
     return x + mlp_out * ls2
 
 
+def _bilinear_resize_nhwc_pure_mlx(
+    x: mx.array,
+    out_height: int,
+    out_width: int,
+    *,
+    align_corners: bool = True,
+) -> mx.array:
+    in_height, in_width = int(x.shape[1]), int(x.shape[2])
+    out = x
+    if in_height != out_height:
+        out = _bilinear_resize_1d(out, out_height, axis=1, align_corners=align_corners)
+    if in_width != out_width:
+        out = _bilinear_resize_1d(out, out_width, axis=2, align_corners=align_corners)
+    return out
+
+
 def bilinear_resize_nhwc(
     x: mx.array,
     out_height: int,
@@ -319,7 +366,11 @@ def bilinear_resize_nhwc(
     *,
     align_corners: bool = True,
 ) -> mx.array:
-    """Separable 1D bilinear resize on `NHWC` tensors matching PyTorch `F.interpolate`."""
+    """2D bilinear resize on `NHWC` tensors matching PyTorch `F.interpolate`.
+
+    Uses a single-pass fused Metal kernel on GPU and falls back to separable 1D MLX ops
+    on CPU or unsupported dtypes.
+    """
 
     if x.ndim != 4:
         raise ValueError(f"bilinear_resize_nhwc expects 4D NHWC tensor, got shape {x.shape}")
@@ -327,15 +378,15 @@ def bilinear_resize_nhwc(
         raise ValueError(f"target size must be positive, got {(out_height, out_width)}")
 
     in_height, in_width = int(x.shape[1]), int(x.shape[2])
+    if in_height <= 0 or in_width <= 0:
+        raise ValueError(f"input spatial size must be positive, got {(in_height, in_width)}")
     if in_height == out_height and in_width == out_width:
         return x
 
-    out = x
-    if in_height != out_height:
-        out = _bilinear_resize_1d(out, out_height, axis=1, align_corners=align_corners)
-    if in_width != out_width:
-        out = _bilinear_resize_1d(out, out_width, axis=2, align_corners=align_corners)
-    return out
+    fused = fused_bilinear_resize_nhwc(x, out_height, out_width, align_corners=align_corners)
+    if fused is not None:
+        return fused
+    return _bilinear_resize_nhwc_pure_mlx(x, out_height, out_width, align_corners=align_corners)
 
 
 def _bilinear_resize_1d(

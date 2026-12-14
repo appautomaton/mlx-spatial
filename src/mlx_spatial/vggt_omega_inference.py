@@ -57,6 +57,19 @@ from .vggt_omega_quant import (
     VggtOmegaPrecisionSpec,
     resolve_vggt_omega_precision,
 )
+from .vggt_omega_stitch import (
+    VggtOmegaWindowAlignment,
+    align_window_to_reference,
+    apply_sim3_to_window_predictions,
+    plan_sliding_windows,
+    resolve_window_overlap,
+)
+from .vggt_omega_video import (
+    VggtOmegaVideoDependencyError,
+    load_and_preprocess_vggt_omega_video,
+    resolve_ffmpeg_binaries,
+    resolve_vggt_omega_input_source,
+)
 
 
 @dataclass(frozen=True)
@@ -111,6 +124,11 @@ class VggtOmegaTrace:
     glb_bytes: int | None = None
     glb_align_to_frame0: bool | None = None
     colmap_space: str | None = None
+    source_type: str = "images"
+    window_size: int | None = None
+    window_overlap: int | None = None
+    window_count: int = 1
+    window_alignments: tuple[VggtOmegaWindowAlignment, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -120,9 +138,14 @@ class VggtOmegaTrace:
             "quantized_tensor_count": self.quantized_tensor_count,
             "exempt_prefixes": list(self.exempt_prefixes),
             "fp32_prefixes": list(self.fp32_prefixes),
+            "source_type": self.source_type,
             "frame_count": self.frame_count,
             "processed_size_hw": list(self.processed_size_hw),
             "patch_grid": list(self.patch_grid),
+            "window_size": self.window_size,
+            "window_overlap": self.window_overlap,
+            "window_count": self.window_count,
+            "window_alignments": [entry.as_dict() for entry in self.window_alignments],
             "exported_point_count": self.exported_point_count,
             "glb_frustum_depth": self.glb_frustum_depth,
             "glb_bytes": self.glb_bytes,
@@ -216,9 +239,14 @@ class VggtOmegaInferencePipeline:
         mode: str = "balanced",
         stride: int = 1,
         max_frames: int | None = None,
+        video_fps: float | None = None,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
         exif_transpose: bool = True,
+        window_size: int | None = None,
+        window_overlap: int | None = None,
         frame_batch_size: int | None = 16,
-        frames_chunk_size: int = 8,
+        frames_chunk_size: int = 2,
         pixel_center_offset: float = 0.5,
         output_dir: str | Path | None = None,
         export_npz: bool = True,
@@ -262,8 +290,62 @@ class VggtOmegaInferencePipeline:
             raise ValueError(
                 f"colmap_space must be one of {VGGT_OMEGA_COLMAP_SPACES}, got {colmap_space!r}"
             )
+        if video_fps is not None and (not math.isfinite(video_fps) or video_fps <= 0.0):
+            raise ValueError(f"video_fps must be finite and positive when set, got {video_fps}")
+        if start_sec is not None and (not math.isfinite(start_sec) or start_sec < 0.0):
+            raise ValueError(f"start_sec must be finite and non-negative when set, got {start_sec}")
+        if end_sec is not None and (not math.isfinite(end_sec) or end_sec <= 0.0):
+            raise ValueError(f"end_sec must be finite and positive when set, got {end_sec}")
+        if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+            raise ValueError(f"end_sec ({end_sec}) must be greater than start_sec ({start_sec})")
+
+        resolved_window_overlap: int | None = None
+        if window_size is None:
+            if window_overlap is not None:
+                raise ValueError("window_overlap requires window_size to be set")
+        else:
+            resolved_window_overlap = resolve_window_overlap(window_size, window_overlap)
+
+        has_video_only_args = any(arg is not None for arg in (video_fps, start_sec, end_sec))
+        input_kind = "images"
+        video_path: Path | None = None
         if isinstance(inputs, VggtOmegaPreprocessedInput):
+            if has_video_only_args:
+                raise ValueError("video_fps, start_sec, and end_sec are only valid for video file inputs")
             _validate_preprocessed_input(inputs)
+            if window_size is not None and inputs.frame_count > window_size:
+                if probe_layers or return_final_tokens:
+                    raise ValueError(
+                        "probe_layers and return_final_tokens are not supported in multi-window "
+                        "sliding-window mode"
+                    )
+        else:
+            input_kind, video_path = resolve_vggt_omega_input_source(inputs)
+            if input_kind != "video" and has_video_only_args:
+                raise ValueError("video_fps, start_sec, and end_sec are only valid for video file inputs")
+            if input_kind == "video":
+                assert video_path is not None
+                if not video_path.exists():
+                    raise FileNotFoundError(f"VGGT-Omega video file not found: {video_path}")
+                try:
+                    resolve_ffmpeg_binaries()
+                except VggtOmegaVideoDependencyError as error:
+                    return VggtOmegaResult(
+                        ready=False,
+                        blocker=VggtOmegaBlocker(
+                            stage="video",
+                            operation="resolve_ffmpeg_binaries",
+                            reason=str(error),
+                            metadata={
+                                "video_path": str(video_path),
+                                "missing_binaries": list(error.missing_binaries),
+                                "install_hint": error.install_hint,
+                            },
+                        ),
+                        predictions=None,
+                        trace=None,
+                        artifacts={},
+                    )
 
         needs_checkpoint_io = (
             self._inspection is None
@@ -338,10 +420,24 @@ class VggtOmegaInferencePipeline:
             reset_mlx_peak_memory()
             t_total_start = perf_counter()
 
-            # Stage 1: Image discovery & streaming preprocessing (CPU / NumPy)
+            # Stage 1: Image or zero-SSD video discovery & streaming preprocessing (CPU / NumPy)
             t0 = perf_counter()
             if isinstance(inputs, VggtOmegaPreprocessedInput):
                 preprocessed = inputs
+            elif input_kind == "video":
+                assert video_path is not None
+                preprocessed = load_and_preprocess_vggt_omega_video(
+                    video_path,
+                    image_resolution=image_resolution,
+                    mode=mode,
+                    patch_size=config.patch_size,
+                    video_fps=video_fps,
+                    stride=stride,
+                    max_frames=max_frames,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    exif_transpose=exif_transpose,
+                )
             else:
                 preprocessed = load_and_preprocess_vggt_omega_images(
                     inputs,
@@ -354,132 +450,330 @@ class VggtOmegaInferencePipeline:
                 )
             stage_timings_s["preprocess"] = perf_counter() - t0
 
-            # Stage 2 & Stage 3: Load & run Aggregator, CameraHead, and DenseHead.
+            if window_size is not None and preprocessed.frame_count > window_size:
+                assert resolved_window_overlap is not None
+                if probe_layers or return_final_tokens:
+                    raise ValueError(
+                        "probe_layers and return_final_tokens are not supported in multi-window "
+                        "sliding-window mode"
+                    )
+                windows = plan_sliding_windows(
+                    preprocessed.frame_count,
+                    window_size,
+                    resolved_window_overlap,
+                )
+            else:
+                windows = ((0, preprocessed.frame_count),)
+
+            # Stage 2, Stage 3 & Stage 4: Single-window or sliding-window Sim(3) reconstruction.
             quantized_count = 0
             probe_probs_np: dict[str, np.ndarray] = {}
+            cam_reg_tokens_np: np.ndarray | None = None
+            final_tokens_np: np.ndarray | None = None
+            window_alignments: list[VggtOmegaWindowAlignment] = []
             try:
-                t0 = perf_counter()
-                aggregator = self._ensure_aggregator(stream_source, config)
-                stage_timings_s["load_aggregator"] = perf_counter() - t0
-                quantized_count += aggregator.quantized_tensor_count
-                memory_snapshots["after_load_aggregator"] = mlx_memory_snapshot().as_dict(
-                    include_cache=True
-                )
-
-                t0 = perf_counter()
-                agg_out = aggregator.forward(
-                    preprocessed.images_nhwc,
-                    probe_layers=probe_layers,
-                    probe_max_queries=probe_max_queries,
-                    eval_interval=eval_interval,
-                    frame_batch_size=frame_batch_size,
-                )
-                cached_tokens = agg_out.cached_tokens
-                if agg_out.probe_attention_probs:
-                    for key, val in agg_out.probe_attention_probs.items():
-                        probe_probs_np[key] = np.array(val.astype(mx.float32), copy=True)
-                last_idx = config.cached_layers[-1]
-                cam_reg_tokens_np = np.array(
-                    cached_tokens[last_idx][:, :, : config.patch_token_start, :].astype(
-                        mx.float32
-                    ),
-                    copy=True,
-                )[0]
-                final_tokens_np: np.ndarray | None = None
-                if return_final_tokens:
-                    final_tokens_np = np.array(
-                        cached_tokens[last_idx].astype(mx.float32), copy=True
+                if len(windows) == 1:
+                    t0 = perf_counter()
+                    aggregator = self._ensure_aggregator(stream_source, config)
+                    stage_timings_s["load_aggregator"] = perf_counter() - t0
+                    quantized_count += aggregator.quantized_tensor_count
+                    memory_snapshots["after_load_aggregator"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
                     )
-                stage_timings_s["aggregator"] = perf_counter() - t0
-                memory_snapshots["after_aggregator"] = mlx_memory_snapshot().as_dict(
-                    include_cache=True
-                )
 
-                if self.staged_unload:
-                    self._aggregator = None
-                    del aggregator
-                del agg_out
-                clear_mlx_cache()
+                    t0 = perf_counter()
+                    agg_out = aggregator.forward(
+                        preprocessed.images_nhwc,
+                        probe_layers=probe_layers,
+                        probe_max_queries=probe_max_queries,
+                        eval_interval=eval_interval,
+                        frame_batch_size=frame_batch_size,
+                    )
+                    cached_tokens = agg_out.cached_tokens
+                    if agg_out.probe_attention_probs:
+                        for key, val in agg_out.probe_attention_probs.items():
+                            probe_probs_np[key] = np.array(val.astype(mx.float32), copy=True)
+                    last_idx = config.cached_layers[-1]
+                    cam_reg_tokens_np = np.array(
+                        cached_tokens[last_idx][:, :, : config.patch_token_start, :].astype(
+                            mx.float32
+                        ),
+                        copy=True,
+                    )[0]
+                    if return_final_tokens:
+                        final_tokens_np = np.array(
+                            cached_tokens[last_idx].astype(mx.float32), copy=True
+                        )
+                    stage_timings_s["aggregator"] = perf_counter() - t0
+                    memory_snapshots["after_aggregator"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
 
-                # Stage 3a: Load & run CameraHead (release before DenseHead if staged_unload=True)
-                t0 = perf_counter()
-                camera_head = self._ensure_camera_head(stream_source, config)
-                load_cam_s = perf_counter() - t0
-                quantized_count += camera_head.quantized_tensor_count
-                memory_snapshots["after_load_camera_head"] = mlx_memory_snapshot().as_dict(
-                    include_cache=True
-                )
-
-                t0 = perf_counter()
-                cam_probe_sink: dict[str, mx.array] | None = {} if probe_layers else None
-                pose_enc_mx = camera_head.forward(
-                    cached_tokens,
-                    patch_token_start=config.patch_token_start,
-                    probe_layers=probe_layers,
-                    probe_max_queries=probe_max_queries,
-                    probe_sink=cam_probe_sink,
-                )
-                mx.eval(pose_enc_mx)
-                pose_enc_np = np.array(pose_enc_mx.astype(mx.float32), copy=True)[0]
-                if cam_probe_sink:
-                    for key, val in cam_probe_sink.items():
-                        probe_probs_np[key] = np.array(val.astype(mx.float32), copy=True)
-                del pose_enc_mx, cam_probe_sink
-                stage_timings_s["camera_head"] = perf_counter() - t0
-
-                if self.staged_unload:
-                    self._camera_head = None
-                    del camera_head
+                    if self.staged_unload:
+                        self._aggregator = None
+                        del aggregator
+                    del agg_out
                     clear_mlx_cache()
 
-                # Stage 3b: Load & run DenseHead in float32, streaming chunks straight to NumPy
-                t0 = perf_counter()
-                dense_head = self._ensure_dense_head(stream_source, config)
-                load_dense_s = perf_counter() - t0
-                stage_timings_s["load_heads"] = load_cam_s + load_dense_s
-                memory_snapshots["after_load_heads"] = mlx_memory_snapshot().as_dict(
-                    include_cache=True
-                )
+                    # Stage 3a: Load & run CameraHead (release before DenseHead if staged_unload=True)
+                    t0 = perf_counter()
+                    camera_head = self._ensure_camera_head(stream_source, config)
+                    load_cam_s = perf_counter() - t0
+                    quantized_count += camera_head.quantized_tensor_count
+                    memory_snapshots["after_load_camera_head"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
 
-                t0 = perf_counter()
-                depth_batch, conf_batch = dense_head.forward_numpy(
-                    cached_tokens,
-                    image_size_hw=preprocessed.processed_size,
-                    patch_token_start=config.patch_token_start,
-                    frames_chunk_size=frames_chunk_size,
-                )
-                depth_np = depth_batch[0]
-                depth_conf_np = conf_batch[0]
-                del depth_batch, conf_batch, cached_tokens
-                stage_timings_s["dense_head"] = perf_counter() - t0
-                memory_snapshots["after_heads"] = mlx_memory_snapshot().as_dict(
-                    include_cache=True
-                )
+                    t0 = perf_counter()
+                    cam_probe_sink: dict[str, mx.array] | None = {} if probe_layers else None
+                    pose_enc_mx = camera_head.forward(
+                        cached_tokens,
+                        patch_token_start=config.patch_token_start,
+                        probe_layers=probe_layers,
+                        probe_max_queries=probe_max_queries,
+                        probe_sink=cam_probe_sink,
+                    )
+                    mx.eval(pose_enc_mx)
+                    pose_enc_np = np.array(pose_enc_mx.astype(mx.float32), copy=True)[0]
+                    if cam_probe_sink:
+                        for key, val in cam_probe_sink.items():
+                            probe_probs_np[key] = np.array(val.astype(mx.float32), copy=True)
+                    del pose_enc_mx, cam_probe_sink
+                    stage_timings_s["camera_head"] = perf_counter() - t0
 
-                if self.staged_unload:
-                    self._dense_head = None
-                    del dense_head
-                clear_mlx_cache()
-                memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict(
-                    include_cache=True
-                )
+                    if self.staged_unload:
+                        self._camera_head = None
+                        del camera_head
+                        clear_mlx_cache()
+
+                    # Stage 3b: Load & run DenseHead in float32, streaming chunks straight to NumPy
+                    t0 = perf_counter()
+                    dense_head = self._ensure_dense_head(stream_source, config)
+                    load_dense_s = perf_counter() - t0
+                    stage_timings_s["load_heads"] = load_cam_s + load_dense_s
+                    memory_snapshots["after_load_heads"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    t0 = perf_counter()
+                    depth_batch, conf_batch = dense_head.forward_numpy(
+                        cached_tokens,
+                        image_size_hw=preprocessed.processed_size,
+                        patch_token_start=config.patch_token_start,
+                        frames_chunk_size=frames_chunk_size,
+                    )
+                    depth_np = depth_batch[0]
+                    depth_conf_np = conf_batch[0]
+                    del depth_batch, conf_batch, cached_tokens
+                    stage_timings_s["dense_head"] = perf_counter() - t0
+                    memory_snapshots["after_heads"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    if self.staged_unload:
+                        self._dense_head = None
+                        del dense_head
+                    clear_mlx_cache()
+                    memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    # Stage 4: Camera decoding & BLAS 3D world-point unprojection (CPU / NumPy)
+                    t0 = perf_counter()
+                    extrinsics, intrinsics = encoding_to_camera(
+                        pose_enc_np, preprocessed.processed_size
+                    )
+                    world_points = unproject_depth_to_world_points(
+                        depth_np,
+                        extrinsics,
+                        intrinsics,
+                        pixel_center_offset=pixel_center_offset,
+                    )
+                    stage_timings_s["unproject"] = perf_counter() - t0
+                else:
+                    # Multi-window Sim(3) mode: keep weights resident across windows, unload once after.
+                    t0 = perf_counter()
+                    aggregator = self._ensure_aggregator(stream_source, config)
+                    stage_timings_s["load_aggregator"] = perf_counter() - t0
+                    quantized_count += aggregator.quantized_tensor_count
+                    memory_snapshots["after_load_aggregator"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    t0 = perf_counter()
+                    camera_head = self._ensure_camera_head(stream_source, config)
+                    load_cam_s = perf_counter() - t0
+                    quantized_count += camera_head.quantized_tensor_count
+                    memory_snapshots["after_load_camera_head"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    t0 = perf_counter()
+                    dense_head = self._ensure_dense_head(stream_source, config)
+                    load_dense_s = perf_counter() - t0
+                    stage_timings_s["load_heads"] = load_cam_s + load_dense_s
+                    memory_snapshots["after_load_heads"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    # Run frame-independent DINOv3 patch_embed ONCE across all S frames.
+                    t0 = perf_counter()
+                    patch_tokens, patch_grid, image_size_hw, _ = aggregator.encode_patches(
+                        preprocessed.images_nhwc,
+                        eval_interval=eval_interval,
+                        frame_batch_size=frame_batch_size,
+                    )
+                    stage_timings_s["patch_embed"] = perf_counter() - t0
+                    memory_snapshots["after_patch_embed"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    num_frames = preprocessed.frame_count
+                    proc_h, proc_w = preprocessed.processed_size
+                    pose_enc_np = np.empty((num_frames, 9), dtype=np.float32)
+                    extrinsics = np.empty((num_frames, 3, 4), dtype=np.float32)
+                    intrinsics = np.empty((num_frames, 3, 3), dtype=np.float32)
+                    depth_np = np.empty((num_frames, proc_h, proc_w, 1), dtype=np.float32)
+                    depth_conf_np = np.empty((num_frames, proc_h, proc_w), dtype=np.float32)
+                    world_points = np.empty((num_frames, proc_h, proc_w, 3), dtype=np.float32)
+
+                    agg_s = 0.0
+                    cam_s = 0.0
+                    dense_s = 0.0
+                    unproj_s = 0.0
+                    stitch_s = 0.0
+                    align_edge_rtol = 0.03 if edge_rtol is None else float(edge_rtol)
+                    prev_end = 0
+
+                    for win_idx, (w_start, w_end) in enumerate(windows):
+                        t0 = perf_counter()
+                        agg_out = aggregator.forward_from_patches(
+                            patch_tokens[:, w_start:w_end, :, :],
+                            patch_grid=patch_grid,
+                            image_size_hw=image_size_hw,
+                            eval_interval=eval_interval,
+                            frame_batch_size=frame_batch_size,
+                        )
+                        cached_tokens = agg_out.cached_tokens
+                        agg_s += perf_counter() - t0
+
+                        t0 = perf_counter()
+                        pose_enc_mx = camera_head.forward(
+                            cached_tokens,
+                            patch_token_start=config.patch_token_start,
+                        )
+                        mx.eval(pose_enc_mx)
+                        pose_enc_w = np.array(pose_enc_mx.astype(mx.float32), copy=True)[0]
+                        del pose_enc_mx
+                        cam_s += perf_counter() - t0
+
+                        t0 = perf_counter()
+                        depth_batch, conf_batch = dense_head.forward_numpy(
+                            cached_tokens,
+                            image_size_hw=preprocessed.processed_size,
+                            patch_token_start=config.patch_token_start,
+                            frames_chunk_size=frames_chunk_size,
+                        )
+                        depth_w = depth_batch[0]
+                        conf_w = conf_batch[0]
+                        del depth_batch, conf_batch, cached_tokens, agg_out
+                        dense_s += perf_counter() - t0
+                        clear_mlx_cache()
+
+                        t0 = perf_counter()
+                        ext_w, intr_w = encoding_to_camera(pose_enc_w, preprocessed.processed_size)
+                        if win_idx == 0:
+                            wp_w = unproject_depth_to_world_points(
+                                depth_w,
+                                ext_w,
+                                intr_w,
+                                pixel_center_offset=pixel_center_offset,
+                            )
+                            unproj_s += perf_counter() - t0
+                            pose_enc_np[w_start:w_end] = pose_enc_w
+                            extrinsics[w_start:w_end] = ext_w
+                            intrinsics[w_start:w_end] = intr_w
+                            depth_np[w_start:w_end] = depth_w
+                            depth_conf_np[w_start:w_end] = conf_w
+                            world_points[w_start:w_end] = wp_w
+                            del wp_w
+                        else:
+                            overlap_end = prev_end
+                            overlap_len = overlap_end - w_start
+                            handoff = (w_start + overlap_end) // 2
+                            wp_src_overlap = unproject_depth_to_world_points(
+                                depth_w[:overlap_len],
+                                ext_w[:overlap_len],
+                                intr_w[:overlap_len],
+                                pixel_center_offset=pixel_center_offset,
+                            )
+                            unproj_s += perf_counter() - t0
+
+                            t_st = perf_counter()
+                            transform, alignment = align_window_to_reference(
+                                window_index=win_idx,
+                                window_range=(w_start, w_end),
+                                overlap_range=(w_start, overlap_end),
+                                handoff_frame=handoff,
+                                ref_world_points=world_points[w_start:overlap_end],
+                                ref_depth=depth_np[w_start:overlap_end],
+                                ref_depth_conf=depth_conf_np[w_start:overlap_end],
+                                ref_extrinsics=extrinsics[w_start:overlap_end],
+                                src_world_points=wp_src_overlap,
+                                src_depth=depth_w[:overlap_len],
+                                src_depth_conf=conf_w[:overlap_len],
+                                src_extrinsics=ext_w[:overlap_len],
+                                overlap_valid_masks=preprocessed.valid_masks[w_start:overlap_end],
+                                edge_rtol=align_edge_rtol,
+                            )
+                            del wp_src_overlap
+
+                            owned_rel = handoff - w_start
+                            pose_owned, ext_owned, depth_owned, wp_owned = (
+                                apply_sim3_to_window_predictions(
+                                    transform=transform,
+                                    extrinsics=ext_w[owned_rel:],
+                                    intrinsics=intr_w[owned_rel:],
+                                    depth=depth_w[owned_rel:],
+                                    image_size_hw=preprocessed.processed_size,
+                                    pixel_center_offset=pixel_center_offset,
+                                )
+                            )
+                            pose_enc_np[handoff:w_end] = pose_owned
+                            extrinsics[handoff:w_end] = ext_owned
+                            intrinsics[handoff:w_end] = intr_w[owned_rel:]
+                            depth_np[handoff:w_end] = depth_owned
+                            depth_conf_np[handoff:w_end] = conf_w[owned_rel:]
+                            world_points[handoff:w_end] = wp_owned
+                            window_alignments.append(alignment)
+                            stitch_s += perf_counter() - t_st
+                            del pose_owned, ext_owned, depth_owned, wp_owned
+
+                        prev_end = w_end
+                        del pose_enc_w, ext_w, intr_w, depth_w, conf_w
+
+                    del patch_tokens
+                    stage_timings_s["aggregator"] = agg_s
+                    stage_timings_s["camera_head"] = cam_s
+                    stage_timings_s["dense_head"] = dense_s
+                    stage_timings_s["unproject"] = unproj_s
+                    stage_timings_s["stitch"] = stitch_s
+                    memory_snapshots["after_windows"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+                    if self.staged_unload:
+                        self.unload()
+                    else:
+                        clear_mlx_cache()
+                    memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
             except Exception:
                 if self.staged_unload:
                     self.unload()
                 else:
                     clear_mlx_cache()
                 raise
-
-        # Stage 4: Camera decoding & BLAS 3D world-point unprojection (CPU / NumPy)
-        t0 = perf_counter()
-        extrinsics, intrinsics = encoding_to_camera(pose_enc_np, preprocessed.processed_size)
-        world_points = unproject_depth_to_world_points(
-            depth_np,
-            extrinsics,
-            intrinsics,
-            pixel_center_offset=pixel_center_offset,
-        )
-        stage_timings_s["unproject"] = perf_counter() - t0
 
         predictions = VggtOmegaPredictions(
             image_paths=preprocessed.image_paths,
@@ -523,6 +817,9 @@ class VggtOmegaInferencePipeline:
                 pixel_center_offset=pixel_center_offset,
                 crop_boxes_xyxy=preprocessed.crop_boxes_xyxy,
                 pad_top_left_hw=preprocessed.pad_top_left_hw,
+                source_type=preprocessed.source_type,
+                source_video_path=preprocessed.source_video_path,
+                frame_timestamps_s=preprocessed.frame_timestamps_s,
             )
             if export_npz:
                 artifacts["scene_npz"] = export_vggt_omega_scene_npz(
@@ -634,6 +931,11 @@ class VggtOmegaInferencePipeline:
             glb_bytes=glb_bytes,
             glb_align_to_frame0=glb_align_to_frame0,
             colmap_space=exported_colmap_space,
+            source_type=preprocessed.source_type,
+            window_size=int(window_size) if window_size is not None else None,
+            window_overlap=resolved_window_overlap,
+            window_count=len(windows),
+            window_alignments=tuple(window_alignments),
         )
         if output_dir is not None:
             artifacts["trace_json"] = export_vggt_omega_trace_json(

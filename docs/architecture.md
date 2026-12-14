@@ -221,11 +221,14 @@ Main modules:
 - `vggt_omega.py`: CLI command routing for download, validate, inspect, reconstruct, and calibrate.
 - `vggt_omega_assets.py`: header-only `.pt` validation, component inventory, and architecture inference.
 - `vggt_omega_preprocess.py`: image discovery, alpha-over-white compositing, aspect cropping, patch-16 resizing, and white center padding.
+- `vggt_omega_video.py`: zero-SSD `ffprobe`/`ffmpeg` streaming video ingestion with DisplayMatrix rotation handling and Pillow-parity resizing.
 - `vggt_omega_quant.py`: runtime precision resolver, 16-bit-scale INT8 NAX linear quantizer, and linear dispatch.
-- `vggt_omega_layers.py`: `mx.fast.layer_norm`, 2D RoPE with `normalize_coords="max"`, `SelfAttentionBlock`, separable NHWC bilinear resize, `pixel_shuffle_nhwc`, and DPT UV embeddings.
-- `vggt_omega_aggregator.py`: streaming DINOv3 patch encoder and 24-layer alternating frame/inter-frame aggregator with register-only bypass.
-- `vggt_omega_heads.py`: streaming `CameraHead` and pure NHWC `float32` DPT `DenseHead`.
+- `vggt_omega_metal.py`: compile-once `mx.fast.metal_kernel` fused QK-Norm+RoPE (`head_dim=64`) and single-pass NHWC 2D bilinear resize kernels with CPU/fallback guards.
+- `vggt_omega_layers.py`: `mx.fast.layer_norm`, 2D RoPE with `normalize_coords="max"`, `SelfAttentionBlock`, Metal-accelerated NHWC bilinear resize, `pixel_shuffle_nhwc`, and DPT UV embeddings.
+- `vggt_omega_aggregator.py`: streaming DINOv3 patch encoder (`encode_patches`) and 24-layer alternating frame/inter-frame aggregator (`forward_from_patches`) with register-only bypass.
+- `vggt_omega_heads.py`: streaming `CameraHead` and pure NHWC `float32` DPT `DenseHead` (`frames_chunk_size=2` default).
 - `vggt_omega_geometry.py`: quaternion/matrix conversion, 9D pose decoding, SE(3) inversion, depth unprojection, confidence masking, and COLMAP intrinsics remapping.
+- `vggt_omega_stitch.py`: overlapping sliding-window planner, log-weighted Umeyama + Huber/Tukey IRLS `Sim(3)` solver, 2-tier camera fallback, and exact window transform/midpoint handoff.
 - `vggt_omega_export.py`: `cameras.json`, `scene.npz`, `trace.json`, shared single-pass point selection, and binary colored `.ply` point-cloud writers.
 - `vggt_omega_scene_glb.py`: zero-dependency glTF 2.0 Scene `.glb` exporter combining linear-RGB colored point clouds with 3D Turbo-colored camera frustums.
 - `vggt_omega_colmap.py`: standard COLMAP sparse reconstruction exporter (`colmap/sparse/0/{cameras.txt,images.txt,points3D.txt,points3D.ply}`) for 3DGS and NeRF toolchains.

@@ -90,7 +90,7 @@ class VggtOmegaAggregator:
         self.inter_frame_blocks = inter_frame_blocks
         self.quantized_tensor_count = quantized_tensor_count
 
-    def forward(
+    def encode_patches(
         self,
         images_nhwc: mx.array | np.ndarray,
         *,
@@ -98,17 +98,11 @@ class VggtOmegaAggregator:
         probe_max_queries: int = 32,
         eval_interval: int = 2,
         frame_batch_size: int | None = 16,
-    ) -> VggtOmegaAggregatorOutput:
-        """Run DINOv3 patch encoder and alternating frame / inter-frame attention.
+    ) -> tuple[mx.array, tuple[int, int], tuple[int, int], dict[str, mx.array]]:
+        """Run the frame-independent DINOv3 patch encoder once across all `S` frames.
 
-        Args:
-            images_nhwc: `[0, 1]` RGB images of shape `(S, H, W, 3)` or `(B, S, H, W, 3)`.
-            probe_layers: Optional layer keys such as `"patch.0"`, `"patch.1"`, `"frame.23"`,
-                `"inter.2"`, `"inter.23"` for attention-distribution KLD calibration.
-            probe_max_queries: Maximum query tokens sampled per probed layer.
-            eval_interval: Evaluate intermediate token state every N blocks to cap lazy graph RAM.
-            frame_batch_size: Optional batch ceiling for frame-independent `patch_embed` and
-                `frame_blocks` (bounds stem activation RAM to O(1) for long video sequences).
+        Returns `(patch_tokens (B, S, N_patch, embed_dim), patch_grid, image_size_hw, patch_probes)`.
+        Sliding-window inference calls this once globally and slices `patch_tokens` per window.
         """
 
         if frame_batch_size is not None and frame_batch_size <= 0:
@@ -150,7 +144,6 @@ class VggtOmegaAggregator:
 
         compute_dtype = self.precision.compute_dtype
         residual_dtype = self.precision.residual_dtype
-        cache_dtype = self.precision.cache_dtype
         proj_dtype = self.patch_proj_weight_ohwi.dtype
         probe_set = set(probe_layers) if probe_layers else set()
         probe_sink: dict[str, mx.array] = {}
@@ -255,7 +248,55 @@ class VggtOmegaAggregator:
 
         x_pe_all = pe_chunks[0] if len(pe_chunks) == 1 else mx.concatenate(pe_chunks, axis=0)
         x_pe_all = x_pe_all.reshape(batch_size, num_frames, num_patches, self.config.embed_dim)
+        mx.eval(x_pe_all)
         del pe_chunks
+        return x_pe_all, (height_patches, width_patches), (height, width), probe_sink
+
+    def forward_from_patches(
+        self,
+        patch_tokens: mx.array,
+        *,
+        patch_grid: tuple[int, int],
+        image_size_hw: tuple[int, int],
+        probe_layers: Collection[str] | None = None,
+        probe_max_queries: int = 32,
+        eval_interval: int = 2,
+        frame_batch_size: int | None = 16,
+        initial_probes: dict[str, mx.array] | None = None,
+    ) -> VggtOmegaAggregatorOutput:
+        """Run alternating `frame_blocks` + `inter_frame_blocks` on pre-encoded `(B, S, N_patch, C)`."""
+
+        if frame_batch_size is not None and frame_batch_size <= 0:
+            raise ValueError(f"frame_batch_size must be positive when set, got {frame_batch_size}")
+        if patch_tokens.ndim != 4 or int(patch_tokens.shape[-1]) != self.config.embed_dim:
+            raise ValueError(
+                f"patch_tokens must have shape (B, S, N_patch, {self.config.embed_dim}), "
+                f"got {patch_tokens.shape}"
+            )
+        batch_size, num_frames, num_patches, _ = (int(dim) for dim in patch_tokens.shape)
+        height_patches, width_patches = int(patch_grid[0]), int(patch_grid[1])
+        height, width = int(image_size_hw[0]), int(image_size_hw[1])
+        if batch_size <= 0 or num_frames <= 0:
+            raise ValueError(
+                f"batch_size and num_frames must be positive, got {(batch_size, num_frames)}"
+            )
+        if height_patches * width_patches != num_patches:
+            raise ValueError(
+                f"patch_grid {patch_grid} does not match patch_tokens count {num_patches}"
+            )
+
+        compute_dtype = self.precision.compute_dtype
+        residual_dtype = self.precision.residual_dtype
+        cache_dtype = self.precision.cache_dtype
+        probe_set = set(probe_layers) if probe_layers else set()
+        probe_sink: dict[str, mx.array] = dict(initial_probes) if initial_probes else {}
+
+        total_frames = batch_size * num_frames
+        tile_size = (
+            total_frames
+            if frame_batch_size is None or total_frames <= frame_batch_size
+            else frame_batch_size
+        )
 
         # Prepend frame-0 and non-frame-0 camera + register tokens (patch_token_start = 17).
         cam_tokens = _slice_and_expand_frame_tokens(
@@ -264,9 +305,14 @@ class VggtOmegaAggregator:
         reg_tokens = _slice_and_expand_frame_tokens(
             self.register_token.astype(residual_dtype), batch_size, num_frames
         )
-        tokens = mx.concatenate((cam_tokens, reg_tokens, x_pe_all), axis=2)
+        pe_in = (
+            patch_tokens.astype(residual_dtype)
+            if patch_tokens.dtype != residual_dtype
+            else patch_tokens
+        )
+        tokens = mx.concatenate((cam_tokens, reg_tokens, pe_in), axis=2)
         mx.eval(tokens)
-        del cam_tokens, reg_tokens, x_pe_all
+        del cam_tokens, reg_tokens, pe_in
 
         patch_token_start = self.config.patch_token_start
         tokens_per_frame = patch_token_start + num_patches
@@ -418,6 +464,45 @@ class VggtOmegaAggregator:
             patch_grid=(height_patches, width_patches),
             image_size_hw=(height, width),
             probe_attention_probs=probe_sink,
+        )
+
+    def forward(
+        self,
+        images_nhwc: mx.array | np.ndarray,
+        *,
+        probe_layers: Collection[str] | None = None,
+        probe_max_queries: int = 32,
+        eval_interval: int = 2,
+        frame_batch_size: int | None = 16,
+    ) -> VggtOmegaAggregatorOutput:
+        """Run DINOv3 patch encoder and alternating frame / inter-frame attention.
+
+        Args:
+            images_nhwc: `[0, 1]` RGB images of shape `(S, H, W, 3)` or `(B, S, H, W, 3)`.
+            probe_layers: Optional layer keys such as `"patch.0"`, `"patch.1"`, `"frame.23"`,
+                `"inter.2"`, `"inter.23"` for attention-distribution KLD calibration.
+            probe_max_queries: Maximum query tokens sampled per probed layer.
+            eval_interval: Evaluate intermediate token state every N blocks to cap lazy graph RAM.
+            frame_batch_size: Optional batch ceiling for frame-independent `patch_embed` and
+                `frame_blocks` (bounds stem activation RAM to O(1) for long video sequences).
+        """
+
+        patch_tokens, patch_grid, image_size_hw, patch_probes = self.encode_patches(
+            images_nhwc,
+            probe_layers=probe_layers,
+            probe_max_queries=probe_max_queries,
+            eval_interval=eval_interval,
+            frame_batch_size=frame_batch_size,
+        )
+        return self.forward_from_patches(
+            patch_tokens,
+            patch_grid=patch_grid,
+            image_size_hw=image_size_hw,
+            probe_layers=probe_layers,
+            probe_max_queries=probe_max_queries,
+            eval_interval=eval_interval,
+            frame_batch_size=frame_batch_size,
+            initial_probes=patch_probes,
         )
 
 

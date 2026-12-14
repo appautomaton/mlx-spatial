@@ -1,5 +1,7 @@
 import json
+import shutil
 import struct
+import subprocess
 
 import numpy as np
 import pytest
@@ -266,6 +268,23 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         )
         with pytest.raises(ValueError, match="crop_boxes_xyxy"):
             pipe.reconstruct(bad_pre, output_dir=bad_out, export_colmap=True)
+        with pytest.raises(ValueError, match="window_overlap requires window_size"):
+            pipe.reconstruct(
+                img_dir, image_resolution=48, mode="max_size", output_dir=bad_out, window_overlap=2
+            )
+        with pytest.raises(ValueError, match="only valid for video file inputs"):
+            pipe.reconstruct(
+                img_dir, image_resolution=48, mode="max_size", output_dir=bad_out, video_fps=2.0
+            )
+        with pytest.raises(ValueError, match="end_sec"):
+            pipe.reconstruct(
+                img_dir,
+                image_resolution=48,
+                mode="max_size",
+                output_dir=bad_out,
+                start_sec=2.0,
+                end_sec=1.0,
+            )
         assert not bad_out.exists()
 
     # 5. staged_unload=True cleans up weights if an exception happens mid-run outside `with`
@@ -417,6 +436,13 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
     assert callable(mlx_spatial.export_vggt_omega_colmap)
     assert callable(mlx_spatial.remap_vggt_omega_intrinsics_for_colmap)
     assert callable(mlx_spatial.select_vggt_omega_point_cloud)
+    assert callable(mlx_spatial.load_and_preprocess_vggt_omega_video)
+    assert callable(mlx_spatial.probe_vggt_omega_video)
+    assert callable(mlx_spatial.plan_sliding_windows)
+    assert mlx_spatial.VGGT_OMEGA_RECOMMENDED_WINDOW_SIZE == 24
+    assert mlx_spatial.VGGT_OMEGA_RECOMMENDED_WINDOW_OVERLAP == 6
+    # Low-level Metal helpers stay module-scoped under mlx_spatial.vggt_omega_metal ([L2]).
+    assert not hasattr(mlx_spatial, "metal_kernels_available")
 
     missing_root = tmp_path / "missing"
     assert vggt_omega_main(["validate", "--root", str(missing_root)]) == 1
@@ -673,3 +699,260 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
             ["calibrate", str(img_dir), "--root", str(weights_dir), "--group-sizes", "32"]
         )
     capsys.readouterr()
+
+
+@pytest.mark.integration
+def test_vggt_omega_sliding_window_video_single_load_and_cli(tmp_path, monkeypatch, capsys) -> None:
+    import mlx_spatial.vggt_omega_inference as vggt_inf
+
+    weights_dir = tmp_path / "weights"
+    write_synthetic_vggt_omega_checkpoint(
+        weights_dir / VGGT_OMEGA_CHECKPOINT_FILENAME,
+        embed_dim=128,
+        num_heads=4,
+        patch_embed_depth=2,
+        aggregator_depth=4,
+        camera_trunk_depth=2,
+        seed=88,
+    )
+
+    # Create an 8-frame synthetic input (real video if ffmpeg exists, else 8 PNG frames)
+    has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+    if has_ffmpeg:
+        video_path = tmp_path / "clip.mp4"
+        raw = bytearray()
+        for idx in range(8):
+            arr = np.zeros((48, 64, 3), dtype=np.uint8)
+            arr[:, :, 0] = (idx * 25 + 20) % 255
+            arr[:, :, 1] = np.linspace(0, 255, 64, dtype=np.uint8)[None, :]
+            arr[:, :, 2] = np.linspace(0, 255, 48, dtype=np.uint8)[:, None]
+            raw.extend(arr.tobytes())
+        subprocess.run(
+            [
+                shutil.which("ffmpeg"),  # type: ignore[list-item]
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                "64x48",
+                "-r",
+                "8",
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "1",
+                str(video_path),
+            ],
+            input=bytes(raw),
+            check=True,
+        )
+        run_input: object = video_path
+        expected_source_type = "video"
+    else:
+        img_dir = tmp_path / "frames8"
+        img_dir.mkdir()
+        _write_test_images(img_dir, count=8)
+        run_input = img_dir
+        expected_source_type = "images"
+
+    # Count checkpoint loads across all 3 windows (S=8, window_size=4, window_overlap=2 -> (0,4),(2,6),(4,8))
+    load_counts = {"agg": 0, "cam": 0, "dense": 0}
+    orig_agg = vggt_inf.load_vggt_omega_aggregator
+    orig_cam = vggt_inf.load_vggt_omega_camera_head
+    orig_dense = vggt_inf.load_vggt_omega_dense_head
+
+    def _spy_agg(*args, **kwargs):
+        load_counts["agg"] += 1
+        return orig_agg(*args, **kwargs)
+
+    def _spy_cam(*args, **kwargs):
+        load_counts["cam"] += 1
+        return orig_cam(*args, **kwargs)
+
+    def _spy_dense(*args, **kwargs):
+        load_counts["dense"] += 1
+        return orig_dense(*args, **kwargs)
+
+    monkeypatch.setattr(vggt_inf, "load_vggt_omega_aggregator", _spy_agg)
+    monkeypatch.setattr(vggt_inf, "load_vggt_omega_camera_head", _spy_cam)
+    monkeypatch.setattr(vggt_inf, "load_vggt_omega_dense_head", _spy_dense)
+
+    out_dir = tmp_path / "windowed_out"
+    pipe = VggtOmegaInferencePipeline(weights_dir, precision="bf16", staged_unload=True)
+    res = pipe.reconstruct(
+        run_input,  # type: ignore[arg-type]
+        image_resolution=48,
+        mode="max_size",
+        window_size=4,
+        window_overlap=2,
+        output_dir=out_dir,
+        export_colmap=True,
+        max_points=300,
+    )
+    assert res.ready and res.predictions is not None and res.trace is not None
+    # Weights MUST load exactly ONCE across all 3 windows and unload once finished!
+    assert load_counts == {"agg": 1, "cam": 1, "dense": 1}
+    assert pipe._aggregator is None and pipe._camera_head is None and pipe._dense_head is None
+
+    assert res.trace.source_type == expected_source_type
+    assert res.trace.window_size == 4
+    assert res.trace.window_overlap == 2
+    assert res.trace.window_count == 3
+    assert len(res.trace.window_alignments) == 2
+    assert "patch_embed" in res.trace.stage_timings_s
+    assert "stitch" in res.trace.stage_timings_s
+    assert res.predictions.camera_and_register_tokens is None
+    assert res.predictions.extrinsics.shape == (8, 3, 4)
+    assert res.predictions.world_points.shape == (8, 32, 48, 3)
+    assert np.all(np.isfinite(res.predictions.extrinsics))
+    assert np.all(np.isfinite(res.predictions.world_points))
+
+    cams = json.loads(res.artifacts["cameras_json"].read_text(encoding="utf-8"))
+    assert cams["source_type"] == expected_source_type
+    assert cams["frame_count"] == 8
+    if has_ffmpeg:
+        assert "source_video_path" in cams
+        assert "timestamp_s" in cams["frames"][0]
+        img_txt = res.artifacts["colmap_images_txt"].read_text(encoding="utf-8")
+        assert "frame_000000.png" in img_txt
+        assert "frame_000007.png" in img_txt
+
+    trace_json = json.loads(res.artifacts["trace_json"].read_text(encoding="utf-8"))
+    assert trace_json["window_count"] == 3
+    assert len(trace_json["window_alignments"]) == 2
+    assert parse_glb(res.artifacts["scene_glb"].read_bytes()).document["asset"]["version"] == "2.0"
+
+    # Reject probe_layers / return_final_tokens in multi-window mode
+    with pytest.raises(ValueError, match="multi-window"):
+        pipe.reconstruct(
+            run_input,  # type: ignore[arg-type]
+            image_resolution=48,
+            mode="max_size",
+            window_size=4,
+            window_overlap=2,
+            probe_layers=("frame.0",),
+        )
+
+    # CLI sliding-window + video flags round-trip (zero disk writes with output_dir omitted)
+    cli_args = [
+        "reconstruct",
+        str(run_input),
+        "--root",
+        str(weights_dir),
+        "--resolution",
+        "48",
+        "--mode",
+        "max_size",
+        "--window-size",
+        "4",
+        "--window-overlap",
+        "2",
+        "--json",
+    ]
+    if has_ffmpeg:
+        cli_args.extend(["--video-fps", "8"])
+    assert vggt_omega_main(cli_args) == 0
+    cli_json = json.loads(capsys.readouterr().out)
+    assert cli_json["ready"] is True
+    assert cli_json["artifacts"] == {}
+    assert cli_json["trace"]["window_count"] == 3
+    assert cli_json["trace"]["source_type"] == expected_source_type
+
+    # window_size >= frame_count transparently stays single-window (window_count == 1)
+    with VggtOmegaInferencePipeline(weights_dir, precision="int8-backbone", staged_unload=False) as reuse_pipe:
+        single_res = reuse_pipe.reconstruct(
+            run_input,  # type: ignore[arg-type]
+            image_resolution=48,
+            mode="max_size",
+            window_size=16,
+            window_overlap=4,
+            output_dir=None,
+        )
+        assert single_res.ready and single_res.trace is not None
+        assert single_res.trace.window_count == 1
+        assert single_res.trace.window_alignments == ()
+        # Second multi-window call on same resident pipeline preserves quantized_tensor_count
+        multi_reuse = reuse_pipe.reconstruct(
+            run_input,  # type: ignore[arg-type]
+            image_resolution=48,
+            mode="max_size",
+            window_size=4,
+            window_overlap=2,
+            output_dir=None,
+        )
+        assert multi_reuse.ready and multi_reuse.trace is not None
+        assert multi_reuse.trace.window_count == 3
+        assert multi_reuse.trace.quantized_tensor_count == single_res.trace.quantized_tensor_count
+
+        # Direct encode_patches + forward_from_patches bit-exact parity vs aggregator.forward (B=2, tiled, probes)
+        agg = reuse_pipe._aggregator
+        assert agg is not None
+        rng_b2 = np.random.default_rng(7)
+        batch2 = rng_b2.random((2, 4, 32, 48, 3), dtype=np.float32)
+        direct_out = agg.forward(batch2, probe_layers=("patch.0", "frame.0"), frame_batch_size=2)
+        pe_toks, pe_grid, pe_hw, pe_probes = agg.encode_patches(
+            batch2, probe_layers=("patch.0", "frame.0"), frame_batch_size=2
+        )
+        split_out = agg.forward_from_patches(
+            pe_toks,
+            patch_grid=pe_grid,
+            image_size_hw=pe_hw,
+            probe_layers=("patch.0", "frame.0"),
+            frame_batch_size=2,
+            initial_probes=pe_probes,
+        )
+        import mlx.core as mx
+
+        last_layer = agg.config.cached_layers[-1]
+        np.testing.assert_array_equal(
+            np.asarray(direct_out.cached_tokens[last_layer].astype(mx.float32)),
+            np.asarray(split_out.cached_tokens[last_layer].astype(mx.float32)),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(direct_out.probe_attention_probs["patch.0"].astype(mx.float32)),
+            np.asarray(split_out.probe_attention_probs["patch.0"].astype(mx.float32)),
+        )
+
+    # Multi-window staged_unload=True releases all weights on mid-window exception
+    err_win_pipe = VggtOmegaInferencePipeline(weights_dir, precision="bf16", staged_unload=True)
+    orig_align = vggt_inf.align_window_to_reference
+
+    def _boom_align(*args, **kwargs):
+        raise RuntimeError("injected window stitch failure")
+
+    monkeypatch.setattr(vggt_inf, "align_window_to_reference", _boom_align)
+    try:
+        with pytest.raises(RuntimeError, match="injected window stitch failure"):
+            err_win_pipe.reconstruct(
+                run_input,  # type: ignore[arg-type]
+                image_resolution=48,
+                mode="max_size",
+                window_size=4,
+                window_overlap=2,
+            )
+        assert err_win_pipe._aggregator is None
+        assert err_win_pipe._camera_head is None
+        assert err_win_pipe._dense_head is None
+    finally:
+        monkeypatch.setattr(vggt_inf, "align_window_to_reference", orig_align)
+
+    # Calibration works seamlessly on video inputs as well
+    if has_ffmpeg:
+        cal_vid = calibrate_vggt_omega_quantization(
+            run_input,  # type: ignore[arg-type]
+            source=weights_dir,
+            reference_precision="bf16",
+            candidates=(("bf16", 64), ("int8-backbone", 64)),
+            image_resolution=48,
+            mode="max_size",
+            max_frames=2,
+            video_fps=8.0,
+        )
+        assert cal_vid.frame_count == 2
+        assert len(cal_vid.entries) == 2

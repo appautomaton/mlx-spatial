@@ -37,6 +37,9 @@ class VggtOmegaPreprocessedInput:
     crop_boxes_xyxy: tuple[tuple[int, int, int, int], ...] = ()
     pad_top_left_hw: tuple[tuple[int, int], ...] = ()
     exif_transposed: bool = True
+    source_type: str = "images"
+    source_video_path: Path | None = None
+    frame_timestamps_s: tuple[float, ...] = ()
 
     @property
     def frame_count(self) -> int:
@@ -147,6 +150,23 @@ def compute_vggt_omega_target_size(
     return new_height, new_width
 
 
+def compute_vggt_omega_crop_box_xyxy(width: int, height: int) -> tuple[int, int, int, int]:
+    """Compute center crop box `(left, top, right, bottom)` clamping `H / W` into `[0.5, 2.0]`."""
+
+    if width <= 0 or height <= 0:
+        raise ValueError(f"image dimensions must be positive, got {(height, width)}")
+    aspect_ratio = height / width
+    if aspect_ratio > VGGT_OMEGA_MAX_ASPECT_RATIO:
+        new_height = max(1, int(width * VGGT_OMEGA_MAX_ASPECT_RATIO))
+        top = (height - new_height) // 2
+        return (0, top, width, top + new_height)
+    if aspect_ratio < VGGT_OMEGA_MIN_ASPECT_RATIO:
+        new_width = max(1, int(height / VGGT_OMEGA_MIN_ASPECT_RATIO))
+        left = (width - new_width) // 2
+        return (left, 0, left + new_width, height)
+    return (0, 0, width, height)
+
+
 def _preprocess_single_pil_image(
     raw_img: Image.Image,
     *,
@@ -176,17 +196,8 @@ def _preprocess_single_pil_image(
         img = img_in.convert("RGB")
 
     width, height = img.size
-    aspect_ratio = height / width
-    crop_box = (0, 0, width, height)
-    if aspect_ratio > VGGT_OMEGA_MAX_ASPECT_RATIO:
-        new_height = max(1, int(width * VGGT_OMEGA_MAX_ASPECT_RATIO))
-        top = (height - new_height) // 2
-        crop_box = (0, top, width, top + new_height)
-        img = img.crop(crop_box)
-    elif aspect_ratio < VGGT_OMEGA_MIN_ASPECT_RATIO:
-        new_width = max(1, int(height / VGGT_OMEGA_MIN_ASPECT_RATIO))
-        left = (width - new_width) // 2
-        crop_box = (left, 0, left + new_width, height)
+    crop_box = compute_vggt_omega_crop_box_xyxy(width, height)
+    if crop_box != (0, 0, width, height):
         img = img.crop(crop_box)
 
     width, height = img.size
@@ -360,6 +371,7 @@ __all__ = [
     "VGGT_OMEGA_MIN_ASPECT_RATIO",
     "VGGT_OMEGA_RESIZE_MODES",
     "VggtOmegaPreprocessedInput",
+    "compute_vggt_omega_crop_box_xyxy",
     "compute_vggt_omega_target_size",
     "discover_vggt_omega_images",
     "load_and_preprocess_vggt_omega_images",

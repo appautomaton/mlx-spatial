@@ -219,7 +219,7 @@ class VggtOmegaDenseHead:
         *,
         image_size_hw: tuple[int, int],
         patch_token_start: int,
-        frames_chunk_size: int = 8,
+        frames_chunk_size: int = 2,
     ) -> tuple[mx.array, mx.array]:
         """Predict `float32` `depth (B, S, H, W, 1)` and `depth_conf (B, S, H, W)` as MLX arrays."""
 
@@ -267,7 +267,7 @@ class VggtOmegaDenseHead:
         *,
         image_size_hw: tuple[int, int],
         patch_token_start: int,
-        frames_chunk_size: int = 8,
+        frames_chunk_size: int = 2,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Stream evaluated DPT chunks straight into pre-allocated NumPy arrays without MLX concat."""
 

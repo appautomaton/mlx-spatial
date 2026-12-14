@@ -27,6 +27,9 @@ def export_vggt_omega_cameras_json(
     pixel_center_offset: float = 0.5,
     crop_boxes_xyxy: Sequence[tuple[int, int, int, int]] = (),
     pad_top_left_hw: Sequence[tuple[int, int]] = (),
+    source_type: str = "images",
+    source_video_path: Path | None = None,
+    frame_timestamps_s: Sequence[float] = (),
 ) -> Path:
     """Write predicted OpenCV extrinsics (w2c + c2w), intrinsics, and crop/pad metadata to JSON."""
 
@@ -47,22 +50,24 @@ def export_vggt_omega_cameras_json(
             if idx < len(pad_top_left_hw)
             else [(int(processed_size[0]) - res_h) // 2, (int(processed_size[1]) - res_w) // 2]
         )
-        frames.append(
-            {
-                "frame_index": idx,
-                "image_path": str(img_path),
-                "original_size_hw": [int(orig_h), int(orig_w)],
-                "crop_box_xyxy": [int(v) for v in crop_box],
-                "resized_size_hw": [res_h, res_w],
-                "pad_top_left_hw": [int(pad_tl[0]), int(pad_tl[1])],
-                "pose_enc": [float(v) for v in pose_enc[idx]],
-                "extrinsics_w2c_3x4": [[float(v) for v in row] for row in extrinsics[idx]],
-                "extrinsics_c2w_4x4": [[float(v) for v in row] for row in cam_to_world[idx]],
-                "intrinsics_3x3": [[float(v) for v in row] for row in intrinsics[idx]],
-            }
-        )
-    payload = {
+        frame_entry: dict[str, object] = {
+            "frame_index": idx,
+            "image_path": str(img_path),
+            "original_size_hw": [int(orig_h), int(orig_w)],
+            "crop_box_xyxy": [int(v) for v in crop_box],
+            "resized_size_hw": [res_h, res_w],
+            "pad_top_left_hw": [int(pad_tl[0]), int(pad_tl[1])],
+            "pose_enc": [float(v) for v in pose_enc[idx]],
+            "extrinsics_w2c_3x4": [[float(v) for v in row] for row in extrinsics[idx]],
+            "extrinsics_c2w_4x4": [[float(v) for v in row] for row in cam_to_world[idx]],
+            "intrinsics_3x3": [[float(v) for v in row] for row in intrinsics[idx]],
+        }
+        if idx < len(frame_timestamps_s):
+            frame_entry["timestamp_s"] = float(frame_timestamps_s[idx])
+        frames.append(frame_entry)
+    payload: dict[str, object] = {
         "model": "VGGT-Omega",
+        "source_type": source_type,
         "coordinate_convention": "opencv_camera_from_world",
         "pixel_center_offset": float(pixel_center_offset),
         "precision": precision,
@@ -70,6 +75,8 @@ def export_vggt_omega_cameras_json(
         "frame_count": len(frames),
         "frames": frames,
     }
+    if source_video_path is not None:
+        payload["source_video_path"] = str(source_video_path)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out_path
 
