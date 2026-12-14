@@ -18,6 +18,7 @@ from .vggt_omega_assets import (
     vggt_omega_download_command,
 )
 from .vggt_omega_calibration import calibrate_vggt_omega_quantization
+from .vggt_omega_colmap import VGGT_OMEGA_COLMAP_SPACES
 from .vggt_omega_inference import VggtOmegaInferencePipeline
 from .vggt_omega_preprocess import (
     VGGT_OMEGA_DEFAULT_IMAGE_RESOLUTION,
@@ -62,7 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("inputs", nargs="+", help="Image file(s) or directory of images.")
     p_rec.add_argument("--root", default=VGGT_OMEGA_DEFAULT_ROOT)
     p_rec.add_argument(
-        "--output-dir", default=None, help="Directory for cameras.json/scene.npz/points.ply/trace.json."
+        "--output-dir",
+        default=None,
+        help="Directory for cameras.json, scene.npz, points.ply, scene.glb, trace.json, and optional colmap/sparse/0/.",
     )
     p_rec.add_argument("--precision", default="bf16", choices=VGGT_OMEGA_PRECISIONS)
     p_rec.add_argument("--group-size", type=int, default=64, choices=VGGT_OMEGA_VALID_GROUP_SIZES)
@@ -98,11 +101,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-points",
         type=int,
         default=500_000,
-        help="Maximum PLY vertices (pass 0 for unlimited).",
+        help="Maximum exported cloud vertices shared across PLY/GLB/COLMAP (pass 0 for unlimited).",
     )
     p_rec.add_argument("--staged-unload", action="store_true")
     p_rec.add_argument("--no-npz", action="store_true")
     p_rec.add_argument("--no-ply", action="store_true")
+    p_rec.add_argument("--no-glb", action="store_true", help="Skip writing scene.glb.")
+    p_rec.add_argument(
+        "--frustum-scale",
+        type=float,
+        default=0.05,
+        help="Camera frustum depth as a fraction of scene extent in scene.glb.",
+    )
+    p_rec.add_argument(
+        "--align-to-frame0",
+        action="store_true",
+        help="Place camera 0 at the glTF origin looking down -Z in scene.glb.",
+    )
+    p_rec.add_argument(
+        "--export-colmap",
+        action="store_true",
+        help="Write a COLMAP sparse model under <output-dir>/colmap/sparse/0/.",
+    )
+    p_rec.add_argument(
+        "--colmap-space",
+        default="original",
+        choices=VGGT_OMEGA_COLMAP_SPACES,
+        help="Pixel space for COLMAP cameras.txt intrinsics (original post-EXIF or processed).",
+    )
     p_rec.add_argument("--json", action="store_true", dest="as_json")
 
     p_cal = subparsers.add_parser(
@@ -196,6 +222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if insp.ready else 1
 
     if args.command == "reconstruct":
+        if args.export_colmap and not args.output_dir:
+            parser.error("--export-colmap requires --output-dir")
         max_points = None if args.max_points == 0 else args.max_points
         frame_batch_size = None if args.frame_batch_size == 0 else args.frame_batch_size
         edge_rtol = None if args.no_edge_filter else args.edge_rtol
@@ -221,6 +249,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     output_dir=args.output_dir,
                     export_npz=not args.no_npz,
                     export_ply=not args.no_ply,
+                    export_glb=not args.no_glb,
+                    frustum_scale=args.frustum_scale,
+                    align_to_frame0=args.align_to_frame0,
+                    export_colmap=args.export_colmap,
+                    colmap_space=args.colmap_space,
                     conf_percentile=args.conf_percentile,
                     min_conf=args.min_conf,
                     max_depth=args.max_depth,

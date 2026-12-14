@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 
 import numpy as np
@@ -34,7 +35,11 @@ def quat_to_mat(quaternions: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
-def mat_to_quat(matrices: np.ndarray) -> np.ndarray:
+def mat_to_quat(
+    matrices: np.ndarray,
+    *,
+    dtype: np.dtype | type = np.float32,
+) -> np.ndarray:
     """Convert `(..., 3, 3)` rotation matrices to unit scalar-last `(x, y, z, w)` quaternions."""
 
     m = np.asarray(matrices, dtype=np.float64)
@@ -80,7 +85,7 @@ def mat_to_quat(matrices: np.ndarray) -> np.ndarray:
             q = -q
         quats[idx] = q
 
-    return quats.reshape(batch_shape + (4,)).astype(np.float32)
+    return quats.reshape(batch_shape + (4,)).astype(dtype, copy=False)
 
 
 def encoding_to_camera(
@@ -150,7 +155,11 @@ def camera_to_encoding(
     return np.concatenate([translation, quat, fov_h[..., None], fov_w[..., None]], axis=-1).astype(np.float32)
 
 
-def closed_form_inverse_se3(se3: np.ndarray) -> np.ndarray:
+def closed_form_inverse_se3(
+    se3: np.ndarray,
+    *,
+    dtype: np.dtype | type = np.float32,
+) -> np.ndarray:
     """Invert `(..., 3, 4)` or `(..., 4, 4)` rigid SE(3) transforms into `(..., 4, 4)`."""
 
     mat = np.asarray(se3, dtype=np.float64)
@@ -166,7 +175,7 @@ def closed_form_inverse_se3(se3: np.ndarray) -> np.ndarray:
     out[..., :3, :3] = rot_t
     out[..., :3, 3:4] = inv_t
     out[..., 3, 3] = 1.0
-    return out.astype(np.float32)
+    return out.astype(dtype, copy=False)
 
 
 def unproject_depth_to_cam_points(
@@ -344,6 +353,110 @@ def build_point_confidence_mask(
     return mask
 
 
+def remap_vggt_omega_intrinsics_for_colmap(
+    intrinsics: np.ndarray,
+    *,
+    processed_size_hw: tuple[int, int],
+    original_sizes_hw: Sequence[tuple[int, int]],
+    resized_sizes_hw: Sequence[tuple[int, int]],
+    crop_boxes_xyxy: Sequence[tuple[int, int, int, int]] = (),
+    pad_top_left_hw: Sequence[tuple[int, int]] = (),
+    pixel_center_offset: float = 0.5,
+    space: str = "original",
+) -> tuple[np.ndarray, tuple[tuple[int, int], ...]]:
+    """Remap processed-space VGGT-Omega intrinsics into exact COLMAP PINHOLE coordinates.
+
+    COLMAP places pixel `(0, 0)` center at `(0.5, 0.5)`. For `space="original"`, this
+    inverts center-padding, bicubic patch-16 resizing, and aspect cropping back to each
+    frame's post-EXIF original `(H0, W0)` dimensions with zero half-pixel bias for both
+    `pixel_center_offset=0.5` and `pixel_center_offset=0.0`.
+    """
+
+    if space not in ("original", "processed"):
+        raise ValueError(f"space must be 'original' or 'processed', got {space!r}")
+    if not math.isfinite(pixel_center_offset):
+        raise ValueError(f"pixel_center_offset must be finite, got {pixel_center_offset}")
+
+    intr = np.asarray(intrinsics, dtype=np.float64)
+    if intr.ndim != 3 or intr.shape[1:] != (3, 3):
+        raise ValueError(f"intrinsics must have shape (S, 3, 3), got {intr.shape}")
+    num_frames = int(intr.shape[0])
+    proc_h, proc_w = int(processed_size_hw[0]), int(processed_size_hw[1])
+    if proc_h <= 0 or proc_w <= 0:
+        raise ValueError(f"processed_size_hw must be positive, got {processed_size_hw}")
+    if len(original_sizes_hw) != num_frames or len(resized_sizes_hw) != num_frames:
+        raise ValueError(
+            f"original_sizes_hw ({len(original_sizes_hw)}) and resized_sizes_hw "
+            f"({len(resized_sizes_hw)}) must match frame count ({num_frames})"
+        )
+    if len(crop_boxes_xyxy) > 0 and len(crop_boxes_xyxy) != num_frames:
+        raise ValueError(
+            f"crop_boxes_xyxy length ({len(crop_boxes_xyxy)}) must match frame count ({num_frames})"
+        )
+    if len(pad_top_left_hw) > 0 and len(pad_top_left_hw) != num_frames:
+        raise ValueError(
+            f"pad_top_left_hw length ({len(pad_top_left_hw)}) must match frame count ({num_frames})"
+        )
+
+    delta_shift = 0.5 - float(pixel_center_offset)
+    remapped = np.zeros((num_frames, 3, 3), dtype=np.float64)
+    target_sizes_hw: list[tuple[int, int]] = []
+
+    for idx in range(num_frames):
+        fx_p = float(intr[idx, 0, 0])
+        fy_p = float(intr[idx, 1, 1])
+        cx_p = float(intr[idx, 0, 2])
+        cy_p = float(intr[idx, 1, 2])
+        if not (math.isfinite(fx_p) and math.isfinite(fy_p) and fx_p > 0.0 and fy_p > 0.0):
+            raise ValueError(f"frame {idx} has non-positive or non-finite focal lengths: {(fx_p, fy_p)}")
+        if not (math.isfinite(cx_p) and math.isfinite(cy_p)):
+            raise ValueError(f"frame {idx} has non-finite principal point: {(cx_p, cy_p)}")
+
+        if space == "processed":
+            fx_out = fx_p
+            fy_out = fy_p
+            cx_out = cx_p + delta_shift
+            cy_out = cy_p + delta_shift
+            target_sizes_hw.append((proc_h, proc_w))
+        else:
+            orig_h, orig_w = int(original_sizes_hw[idx][0]), int(original_sizes_hw[idx][1])
+            res_h, res_w = int(resized_sizes_hw[idx][0]), int(resized_sizes_hw[idx][1])
+            if orig_h <= 0 or orig_w <= 0 or res_h <= 0 or res_w <= 0:
+                raise ValueError(
+                    f"frame {idx} dimensions must be positive: orig={(orig_h, orig_w)}, resized={(res_h, res_w)}"
+                )
+            if len(crop_boxes_xyxy) > 0:
+                left, top, right, bottom = (int(v) for v in crop_boxes_xyxy[idx])
+            else:
+                left, top, right, bottom = 0, 0, orig_w, orig_h
+            crop_w = right - left
+            crop_h = bottom - top
+            if crop_w <= 0 or crop_h <= 0:
+                raise ValueError(f"frame {idx} has invalid crop box: {(left, top, right, bottom)}")
+
+            if len(pad_top_left_hw) > 0:
+                pad_top, pad_left = int(pad_top_left_hw[idx][0]), int(pad_top_left_hw[idx][1])
+            else:
+                pad_top = (proc_h - res_h) // 2
+                pad_left = (proc_w - res_w) // 2
+
+            sx = float(crop_w) / float(res_w)
+            sy = float(crop_h) / float(res_h)
+            fx_out = sx * fx_p
+            fy_out = sy * fy_p
+            cx_out = sx * (cx_p + delta_shift - float(pad_left)) + float(left)
+            cy_out = sy * (cy_p + delta_shift - float(pad_top)) + float(top)
+            target_sizes_hw.append((orig_h, orig_w))
+
+        remapped[idx, 0, 0] = fx_out
+        remapped[idx, 1, 1] = fy_out
+        remapped[idx, 0, 2] = cx_out
+        remapped[idx, 1, 2] = cy_out
+        remapped[idx, 2, 2] = 1.0
+
+    return remapped, tuple(target_sizes_hw)
+
+
 __all__ = [
     "build_point_confidence_mask",
     "camera_to_encoding",
@@ -352,6 +465,7 @@ __all__ = [
     "encoding_to_camera",
     "mat_to_quat",
     "quat_to_mat",
+    "remap_vggt_omega_intrinsics_for_colmap",
     "rotation_geodesic_error_deg",
     "unproject_depth_to_cam_points",
     "unproject_depth_to_world_points",

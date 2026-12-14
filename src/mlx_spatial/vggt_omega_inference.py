@@ -25,12 +25,18 @@ from .vggt_omega_assets import (
     inspect_vggt_omega_checkpoint,
     validate_vggt_omega_assets,
 )
+from .vggt_omega_colmap import (
+    VGGT_OMEGA_COLMAP_SPACES,
+    export_vggt_omega_colmap,
+)
 from .vggt_omega_export import (
     export_vggt_omega_cameras_json,
     export_vggt_omega_point_cloud_ply,
     export_vggt_omega_scene_npz,
     export_vggt_omega_trace_json,
+    select_vggt_omega_point_cloud,
 )
+from .vggt_omega_scene_glb import export_vggt_omega_scene_glb
 from .vggt_omega_geometry import (
     build_point_confidence_mask,
     encoding_to_camera,
@@ -101,6 +107,10 @@ class VggtOmegaTrace:
     exempt_prefixes: tuple[str, ...] = ()
     fp32_prefixes: tuple[str, ...] = ()
     exported_point_count: int | None = None
+    glb_frustum_depth: float | None = None
+    glb_bytes: int | None = None
+    glb_align_to_frame0: bool | None = None
+    colmap_space: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -114,6 +124,10 @@ class VggtOmegaTrace:
             "processed_size_hw": list(self.processed_size_hw),
             "patch_grid": list(self.patch_grid),
             "exported_point_count": self.exported_point_count,
+            "glb_frustum_depth": self.glb_frustum_depth,
+            "glb_bytes": self.glb_bytes,
+            "glb_align_to_frame0": self.glb_align_to_frame0,
+            "colmap_space": self.colmap_space,
             "stage_timings_s": dict(self.stage_timings_s),
             "memory_snapshots": dict(self.memory_snapshots),
             "model_config": dict(self.model_config),
@@ -209,6 +223,11 @@ class VggtOmegaInferencePipeline:
         output_dir: str | Path | None = None,
         export_npz: bool = True,
         export_ply: bool = True,
+        export_glb: bool = True,
+        frustum_scale: float = 0.05,
+        align_to_frame0: bool = False,
+        export_colmap: bool = False,
+        colmap_space: str = "original",
         conf_percentile: float = 20.0,
         min_conf: float | None = None,
         max_depth: float | None = None,
@@ -237,6 +256,12 @@ class VggtOmegaInferencePipeline:
             raise ValueError(f"max_depth must be finite and positive when set, got {max_depth}")
         if min_conf is not None and not math.isfinite(min_conf):
             raise ValueError(f"min_conf must be finite when set, got {min_conf}")
+        if not math.isfinite(frustum_scale) or frustum_scale <= 0.0:
+            raise ValueError(f"frustum_scale must be finite and positive, got {frustum_scale}")
+        if colmap_space not in VGGT_OMEGA_COLMAP_SPACES:
+            raise ValueError(
+                f"colmap_space must be one of {VGGT_OMEGA_COLMAP_SPACES}, got {colmap_space!r}"
+            )
         if isinstance(inputs, VggtOmegaPreprocessedInput):
             _validate_preprocessed_input(inputs)
 
@@ -477,6 +502,10 @@ class VggtOmegaInferencePipeline:
         # Stage 5: Optional disk export (strictly zero disk writes when output_dir is None)
         artifacts: dict[str, Path] = {}
         exported_point_count: int | None = None
+        glb_frustum_depth: float | None = None
+        glb_bytes: int | None = None
+        glb_align_to_frame0: bool | None = None
+        exported_colmap_space: str | None = None
         if output_dir is not None:
             t0 = perf_counter()
             out_root = Path(output_dir)
@@ -508,7 +537,10 @@ class VggtOmegaInferencePipeline:
                     world_points=world_points,
                     image_paths=preprocessed.image_paths,
                 )
-            if export_ply:
+
+            selected_xyz: np.ndarray | None = None
+            selected_rgb_f: np.ndarray | None = None
+            if export_ply or export_glb or export_colmap:
                 mask = build_point_confidence_mask(
                     depth_np,
                     depth_conf_np,
@@ -518,14 +550,69 @@ class VggtOmegaInferencePipeline:
                     max_depth=max_depth,
                     edge_rtol=edge_rtol,
                 )
-                ply_path, exported_point_count = export_vggt_omega_point_cloud_ply(
-                    out_root / "points.ply",
-                    world_points=world_points,
-                    colors_rgb_float=preprocessed.images_nhwc,
-                    mask=mask,
+                selected_xyz, selected_rgb_f = select_vggt_omega_point_cloud(
+                    world_points,
+                    preprocessed.images_nhwc,
+                    mask,
                     max_points=max_points,
                 )
+                exported_point_count = int(selected_xyz.shape[0])
+
+            if export_ply and selected_xyz is not None and selected_rgb_f is not None:
+                ply_path, _ = export_vggt_omega_point_cloud_ply(
+                    out_root / "points.ply",
+                    selected_points_xyz=selected_xyz,
+                    selected_colors_rgb_float=selected_rgb_f,
+                )
                 artifacts["points_ply"] = ply_path
+
+            if export_glb and selected_xyz is not None and selected_rgb_f is not None:
+                t_glb = perf_counter()
+                glb_stats = export_vggt_omega_scene_glb(
+                    out_root / "scene.glb",
+                    extrinsics=extrinsics,
+                    intrinsics=intrinsics,
+                    processed_size_hw=preprocessed.processed_size,
+                    selected_points_xyz=selected_xyz,
+                    selected_colors_rgb_float=selected_rgb_f,
+                    resized_sizes_hw=preprocessed.resized_sizes,
+                    pad_top_left_hw=preprocessed.pad_top_left_hw,
+                    frustum_scale=frustum_scale,
+                    align_to_frame0=align_to_frame0,
+                )
+                stage_timings_s["export_glb"] = perf_counter() - t_glb
+                assert glb_stats.path is not None
+                artifacts["scene_glb"] = glb_stats.path
+                glb_frustum_depth = glb_stats.frustum_depth
+                glb_bytes = glb_stats.byte_length
+                glb_align_to_frame0 = glb_stats.align_to_frame0
+
+            if export_colmap and selected_xyz is not None and selected_rgb_f is not None:
+                t_colmap = perf_counter()
+                colmap_stats = export_vggt_omega_colmap(
+                    out_root / "colmap",
+                    image_paths=preprocessed.image_paths,
+                    extrinsics=extrinsics,
+                    intrinsics=intrinsics,
+                    processed_size_hw=preprocessed.processed_size,
+                    original_sizes_hw=preprocessed.original_sizes,
+                    resized_sizes_hw=preprocessed.resized_sizes,
+                    crop_boxes_xyxy=preprocessed.crop_boxes_xyxy,
+                    pad_top_left_hw=preprocessed.pad_top_left_hw,
+                    pixel_center_offset=pixel_center_offset,
+                    space=colmap_space,
+                    exif_transposed=preprocessed.exif_transposed,
+                    selected_points_xyz=selected_xyz,
+                    selected_colors_rgb_float=selected_rgb_f,
+                )
+                stage_timings_s["export_colmap"] = perf_counter() - t_colmap
+                artifacts["colmap_sparse_dir"] = colmap_stats.sparse_dir
+                artifacts["colmap_cameras_txt"] = colmap_stats.cameras_txt
+                artifacts["colmap_images_txt"] = colmap_stats.images_txt
+                artifacts["colmap_points3d_txt"] = colmap_stats.points3d_txt
+                artifacts["colmap_points3d_ply"] = colmap_stats.points3d_ply
+                exported_colmap_space = colmap_stats.space
+
             stage_timings_s["export"] = perf_counter() - t0
 
         stage_timings_s["total"] = perf_counter() - t_total_start
@@ -543,6 +630,10 @@ class VggtOmegaInferencePipeline:
             exempt_prefixes=self.precision_spec.exempt_prefixes,
             fp32_prefixes=self.precision_spec.fp32_prefixes,
             exported_point_count=exported_point_count,
+            glb_frustum_depth=glb_frustum_depth,
+            glb_bytes=glb_bytes,
+            glb_align_to_frame0=glb_align_to_frame0,
+            colmap_space=exported_colmap_space,
         )
         if output_dir is not None:
             artifacts["trace_json"] = export_vggt_omega_trace_json(
@@ -608,6 +699,10 @@ def _validate_preprocessed_input(inputs: VggtOmegaPreprocessedInput) -> None:
             f"preprocessed images_nhwc must have shape (S, H, W, 3), got {inputs.images_nhwc.shape}"
         )
     num_frames, height, width = inputs.images_nhwc.shape[:3]
+    if num_frames <= 0 or height <= 0 or width <= 0:
+        raise ValueError(
+            f"preprocessed images_nhwc dimensions must be positive, got {(num_frames, height, width)}"
+        )
     if inputs.valid_masks.shape != (num_frames, height, width):
         raise ValueError(
             f"preprocessed valid_masks shape {inputs.valid_masks.shape} does not match "
@@ -627,11 +722,29 @@ def _validate_preprocessed_input(inputs: VggtOmegaPreprocessedInput) -> None:
             f"preprocessed original_sizes ({len(inputs.original_sizes)}) and resized_sizes "
             f"({len(inputs.resized_sizes)}) must match frame count ({num_frames})"
         )
-    if inputs.crop_boxes_xyxy and len(inputs.crop_boxes_xyxy) != num_frames:
-        raise ValueError(
-            f"preprocessed crop_boxes_xyxy length ({len(inputs.crop_boxes_xyxy)}) != frame count ({num_frames})"
-        )
-    if inputs.pad_top_left_hw and len(inputs.pad_top_left_hw) != num_frames:
+    for idx, (orig_hw, res_hw) in enumerate(
+        zip(inputs.original_sizes, inputs.resized_sizes, strict=True)
+    ):
+        if int(orig_hw[0]) <= 0 or int(orig_hw[1]) <= 0:
+            raise ValueError(
+                f"preprocessed original_sizes[{idx}] must be positive, got {orig_hw}"
+            )
+        if int(res_hw[0]) <= 0 or int(res_hw[1]) <= 0:
+            raise ValueError(
+                f"preprocessed resized_sizes[{idx}] must be positive, got {res_hw}"
+            )
+    if len(inputs.crop_boxes_xyxy) > 0:
+        if len(inputs.crop_boxes_xyxy) != num_frames:
+            raise ValueError(
+                f"preprocessed crop_boxes_xyxy length ({len(inputs.crop_boxes_xyxy)}) != frame count ({num_frames})"
+            )
+        for idx, box in enumerate(inputs.crop_boxes_xyxy):
+            left, top, right, bottom = (int(v) for v in box)
+            if right <= left or bottom <= top:
+                raise ValueError(
+                    f"preprocessed crop_boxes_xyxy[{idx}] must have right > left and bottom > top, got {box}"
+                )
+    if len(inputs.pad_top_left_hw) > 0 and len(inputs.pad_top_left_hw) != num_frames:
         raise ValueError(
             f"preprocessed pad_top_left_hw length ({len(inputs.pad_top_left_hw)}) != frame count ({num_frames})"
         )

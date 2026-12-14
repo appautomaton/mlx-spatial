@@ -36,6 +36,7 @@ class VggtOmegaPreprocessedInput:
     mode: str
     crop_boxes_xyxy: tuple[tuple[int, int, int, int], ...] = ()
     pad_top_left_hw: tuple[tuple[int, int], ...] = ()
+    exif_transposed: bool = True
 
     @property
     def frame_count(self) -> int:
@@ -212,6 +213,7 @@ def _assemble_preprocessed_batch(
     image_resolution: int,
     mode: str,
     patch_size: int,
+    exif_transposed: bool = True,
 ) -> VggtOmegaPreprocessedInput:
     max_height = max(size[0] for size in resized_sizes)
     max_width = max(size[1] for size in resized_sizes)
@@ -239,6 +241,7 @@ def _assemble_preprocessed_batch(
         mode=mode,
         crop_boxes_xyxy=tuple(crop_boxes_xyxy),
         pad_top_left_hw=tuple(pad_top_left),
+        exif_transposed=bool(exif_transposed),
     )
 
 
@@ -300,6 +303,7 @@ def preprocess_vggt_omega_pil_images(
         image_resolution=image_resolution,
         mode=mode,
         patch_size=patch_size,
+        exif_transposed=exif_transpose,
     )
 
 
@@ -344,6 +348,7 @@ def load_and_preprocess_vggt_omega_images(
         image_resolution=image_resolution,
         mode=mode,
         patch_size=patch_size,
+        exif_transposed=exif_transpose,
     )
 
 

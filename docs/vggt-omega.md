@@ -23,11 +23,26 @@ uv run mlx-spatial-vggt-omega inspect
    - Frame-independent `patch_embed` and `frame_blocks` automatically tile across `frame_batch_size` (default `16`) so stem activation memory stays $O(1)$ on long sequences.
    - `LinearKMaskedBias` folds `bias * bias_mask` once at load time (zeroing aggregator `qkv` biases and masking the `K` slice in `camera_head.trunk`).
    - Residual streams accumulate in `float32`, while attention and matmuls run in `bfloat16` or INT8 affine `quantized_matmul` directly through `mx.fast.scaled_dot_product_attention`. Cached layers `(4, 11, 17, 23)` are stored in `bfloat16` (matching `fp32` cache accuracy within `0.001°` rotation error while halving cache RAM).
-3. **Heads, Geometry & Export (`vggt_omega_heads.py`, `vggt_omega_geometry.py`, `vggt_omega_export.py`):**
+3. **Heads, Geometry & Export (`vggt_omega_heads.py`, `vggt_omega_geometry.py`, `vggt_omega_export.py`, `vggt_omega_scene_glb.py`, `vggt_omega_colmap.py`):**
    - `CameraHead`: 4 cross-frame attention blocks over the 17 camera/register tokens (`bfloat16` under `bf16`/`int8-backbone`, INT8 NAX under `int8-trunk`, `float32` under `fp32`) with `float32` norms and `camera_branch` predicting 9D `[tx, ty, tz, qx, qy, qz, qw, fov_h, fov_w]` (`ReLU(fov) + 0.01`).
    - `DenseHead`: pure NHWC `float32` DPT head with per-run cached UV sinusoidal positional embeddings (`ratio=0.1`), separable 1D bilinear interpolation (`align_corners=True`), `pixel_shuffle(4)`, `exp` depth, and `1 + exp` confidence, streaming chunks directly into pre-allocated NumPy outputs.
-   - Geometry uses BLAS batched unprojection (defaulting to COLMAP `pixel_center_offset=0.5`, pass `--pixel-center-offset 0.0` for verbatim `demo_gradio.py` indices), `w >= 0` canonical quaternions, and default 3x3 relative depth-discontinuity ("flying pixel") filtering (`--edge-rtol 0.03`).
-   - Exporting writes `cameras.json` (with `extrinsics_w2c_3x4`, `extrinsics_c2w_4x4`, `crop_box_xyxy`, and `pad_top_left_hw`), `scene.npz`, index-first stratified binary colored `points.ply`, and `trace.json`.
+   - Geometry uses BLAS batched unprojection (defaulting to COLMAP `pixel_center_offset=0.5`, pass `--pixel-center-offset 0.0` for verbatim `demo_gradio.py` indices), `w >= 0` canonical quaternions, exact processed-to-original intrinsics remapping, and default 3x3 relative depth-discontinuity ("flying pixel") filtering (`--edge-rtol 0.03`).
+   - Exporting runs single-pass point selection once per run and writes `cameras.json` (with `extrinsics_w2c_3x4`, `extrinsics_c2w_4x4`, `crop_box_xyxy`, and `pad_top_left_hw`), `scene.npz`, index-first stratified binary colored `points.ply`, zero-dependency glTF 2.0 `scene.glb` (enabled by default, disable via `--no-glb`), optional COLMAP sparse output under `colmap/sparse/0/` (`--export-colmap`), and `trace.json`.
+
+## Scene GLB & COLMAP Export
+
+When `--output-dir` is passed, `mlx-spatial-vggt-omega reconstruct` writes two downstream-ready scene exports alongside `cameras.json`, `scene.npz`, and `points.ply`:
+
+- **Scene `.glb` (`scene.glb`, default on, `--no-glb` to skip):**
+  - Pure-NumPy glTF 2.0 binary file with zero third-party mesh dependencies (`KHR_materials_unlit` declared in `extensionsUsed`).
+  - Converts OpenCV right-handed Y-down world coordinates into glTF 2.0 right-handed Y-up (`(x, -y, -z)`, `det = +1`). Pass `--align-to-frame0` to place camera 0 at `(0, 0, 0)` looking along `-Z` with `+Y` up.
+  - Combines a `PointCloud` (`mode=0 POINTS`, 4-byte-aligned linear RGB `COLOR_0` via IEC 61966-2-1 EOTF) and `CameraFrustums` (`mode=4 TRIANGLES`: translucent 5-vertex pyramid walls plus solid 3D triangular-prism struts and a top-edge up-orientation fin colored across a 16-stop Turbo ramp). Each frustum uses the frame's active unpadded aspect ratio and scales automatically with scene extent (`--frustum-scale`, default `0.05`).
+  - **Viewer compatibility:** Three.js, viser, Babylon.js, `<model-viewer>`, and Open3D render both the colored `POINTS` cloud and 3D `CameraFrustums` directly. Blender imports both nodes cleanly (`PointCloud` vertices with linear `Color` attribute and full `CameraFrustums` meshes). macOS Quick Look opens `.usdz` rather than `.glb` directly, and RealityKit/SceneKit skip glTF `mode=0 POINTS` primitives while still displaying the `TRIANGLES` camera frustums.
+- **COLMAP Sparse Reconstruction (`colmap/sparse/0/`, opt-in via `--export-colmap`):**
+  - Writes standard text and PLY artifacts directly consumable by Brush, gsplat, Nerfstudio, official `gaussian-splatting`, and Postshot:
+    - `cameras.txt`: 1-indexed `PINHOLE` cameras remapped to `--colmap-space original` (default, inverting center-padding, bicubic patch-16 resizing, and aspect cropping back to each frame's post-EXIF original `(H, W)`) or `--colmap-space processed` (matching the padded `processed_size` canvas). Both modes compensate `pixel_center_offset` (`0.5` or `0.0`) exactly into COLMAP's `+0.5` pixel-center convention.
+    - `images.txt`: 1-indexed OpenCV camera-from-world extrinsics with scalar-first `QW QX QY QZ` unit quaternions, collision-free POSIX relative names, and the required blank `POINTS2D[]` line per image.
+    - `points3D.txt` and `points3D.ply`: the exact same filtered point cloud (`points3D.ply` includes zero `nx, ny, nz` float normals at 27 bytes/point for official 3DGS `fetchPly()` compatibility).
 
 ## Runtime Mixed Precision & In-RAM INT8 Calibration
 
@@ -62,11 +77,14 @@ On 16 views (`small-room-16`, `416x624`) with `int8-trunk` (`staged_unload=True`
 # Pure in-RAM reconstruction (no files written unless --output-dir is set)
 uv run mlx-spatial-vggt-omega reconstruct path/to/frames --precision int8-trunk
 
-# Reconstruct with surgical fp32 protection on early DINOv3 blocks and export scene artifacts
+# Reconstruct with surgical fp32 protection, aligned Scene GLB, and COLMAP sparse export
 uv run mlx-spatial-vggt-omega reconstruct path/to/frames \
   --precision int8-trunk \
   --fp32-prefixes aggregator.patch_embed.blocks.0.,aggregator.patch_embed.blocks.1. \
   --staged-unload \
+  --align-to-frame0 \
+  --export-colmap \
+  --colmap-space original \
   --output-dir outputs/vggt-omega/demo
 
 # Run in-RAM Calibration v2 across precisions and group sizes

@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 import mlx_spatial
+from mlx_spatial.spatialkit.glb_compare import parse_glb
 from mlx_spatial.vggt_omega import main as vggt_omega_main
 from mlx_spatial.vggt_omega_assets import VGGT_OMEGA_CHECKPOINT_FILENAME
 from mlx_spatial.vggt_omega_calibration import (
@@ -16,6 +17,10 @@ from mlx_spatial.vggt_omega_calibration import (
 )
 from mlx_spatial.vggt_omega_export import export_vggt_omega_point_cloud_ply
 from mlx_spatial.vggt_omega_inference import VggtOmegaInferencePipeline, VggtOmegaPredictions
+from mlx_spatial.vggt_omega_preprocess import (
+    VggtOmegaPreprocessedInput,
+    load_and_preprocess_vggt_omega_images,
+)
 from tests.vggt_omega_test_utils import write_synthetic_vggt_omega_checkpoint
 
 
@@ -82,8 +87,26 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert pipe._aggregator is not None
         assert pipe._camera_head is not None
         assert pipe._dense_head is not None
-        assert set(res_exp.artifacts) == {"cameras_json", "scene_npz", "points_ply", "trace_json"}
+        assert set(res_exp.artifacts) == {
+            "cameras_json",
+            "scene_npz",
+            "points_ply",
+            "scene_glb",
+            "trace_json",
+        }
         assert res_exp.trace is not None and res_exp.trace.exported_point_count == 500
+        assert res_exp.trace.glb_bytes is not None and res_exp.trace.glb_bytes > 0
+        assert res_exp.trace.glb_frustum_depth is not None and res_exp.trace.glb_frustum_depth > 0.0
+        assert res_exp.trace.glb_align_to_frame0 is False
+        assert res_exp.trace.colmap_space is None
+        assert "export_glb" in res_exp.trace.stage_timings_s
+        glb_parsed = parse_glb(res_exp.artifacts["scene_glb"].read_bytes())
+        assert glb_parsed.document["asset"]["version"] == "2.0"
+        assert [node["name"] for node in glb_parsed.document["nodes"]] == [
+            "VGGT_Omega_Scene",
+            "PointCloud",
+            "CameraFrustums",
+        ]
         cam_payload = json.loads(res_exp.artifacts["cameras_json"].read_text(encoding="utf-8"))
         assert cam_payload["frame_count"] == 2
         assert cam_payload["precision"] == "int8-backbone"
@@ -92,6 +115,8 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert "extrinsics_c2w_4x4" in cam_payload["frames"][0]
         trace_payload = json.loads(res_exp.artifacts["trace_json"].read_text(encoding="utf-8"))
         assert trace_payload["exported_point_count"] == 500
+        assert trace_payload["glb_bytes"] == res_exp.trace.glb_bytes
+        assert trace_payload["colmap_space"] is None
 
         with np.load(res_exp.artifacts["scene_npz"]) as bundle:
             assert bundle["depth"].shape == (2, 32, 48, 1)
@@ -107,7 +132,7 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert all(np.isfinite([x0, y0, z0]))
         assert all(0 <= ch <= 255 for ch in (r0, g0, b0))
 
-        # Second call reuses loaded weights and honors export_npz=False, export_ply=False
+        # Second call reuses loaded weights and honors export_npz=False, export_ply=False, export_glb=False
         out_cam_only = tmp_path / "out_cam"
         res_reuse = pipe.reconstruct(
             img_dir,
@@ -116,9 +141,77 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
             output_dir=out_cam_only,
             export_npz=False,
             export_ply=False,
+            export_glb=False,
         )
         assert res_reuse.ready
         assert set(res_reuse.artifacts) == {"cameras_json", "trace_json"}
+
+        # Third call exercises ALL point exporters together (PLY + Scene GLB + COLMAP)
+        # and verifies identical single-pass selected XYZ/RGB across every artifact, plus raw EXIF header.
+        out_colmap = tmp_path / "out_colmap"
+        pre_raw = load_and_preprocess_vggt_omega_images(
+            img_dir, image_resolution=48, mode="max_size", exif_transpose=False
+        )
+        assert pre_raw.exif_transposed is False
+        res_colmap = pipe.reconstruct(
+            pre_raw,
+            output_dir=out_colmap,
+            export_npz=False,
+            export_ply=True,
+            export_glb=True,
+            align_to_frame0=False,
+            export_colmap=True,
+            colmap_space="original",
+            max_points=200,
+        )
+        assert res_colmap.ready and res_colmap.trace is not None
+        assert set(res_colmap.artifacts) == {
+            "cameras_json",
+            "points_ply",
+            "scene_glb",
+            "colmap_sparse_dir",
+            "colmap_cameras_txt",
+            "colmap_images_txt",
+            "colmap_points3d_txt",
+            "colmap_points3d_ply",
+            "trace_json",
+        }
+        assert res_colmap.trace.exported_point_count == 200
+        assert res_colmap.trace.glb_align_to_frame0 is False
+        assert res_colmap.trace.colmap_space == "original"
+        assert "export_colmap" in res_colmap.trace.stage_timings_s
+        assert "space: original (raw)" in res_colmap.artifacts["colmap_cameras_txt"].read_text(encoding="utf-8")
+
+        # Verify points.ply, scene.glb PointCloud, colmap points3D.txt, and colmap points3D.ply
+        # all received the EXACT same 200 selected points.
+        ply_raw = res_colmap.artifacts["points_ply"].read_bytes()
+        ply_body = ply_raw[ply_raw.index(b"end_header\n") + len(b"end_header\n") :]
+        cply_raw = res_colmap.artifacts["colmap_points3d_ply"].read_bytes()
+        cply_body = cply_raw[cply_raw.index(b"end_header\n") + len(b"end_header\n") :]
+        ply_xyz = np.array([struct.unpack_from("<fff", ply_body, i * 15) for i in range(200)], dtype=np.float32)
+        ply_rgb = np.array([struct.unpack_from("<BBB", ply_body, i * 15 + 12) for i in range(200)], dtype=np.uint8)
+        cply_xyz = np.array([struct.unpack_from("<fff", cply_body, i * 27) for i in range(200)], dtype=np.float32)
+        cply_rgb = np.array([struct.unpack_from("<BBB", cply_body, i * 27 + 24) for i in range(200)], dtype=np.uint8)
+        np.testing.assert_array_equal(ply_xyz, cply_xyz)
+        np.testing.assert_array_equal(ply_rgb, cply_rgb)
+
+        glb_all = parse_glb(res_colmap.artifacts["scene_glb"].read_bytes())
+        pt_acc_idx = glb_all.document["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        pt_acc = glb_all.document["accessors"][pt_acc_idx]
+        pt_bv = glb_all.document["bufferViews"][pt_acc["bufferView"]]
+        glb_xyz = np.frombuffer(
+            glb_all.bin_blob, dtype="<f4", count=200 * 3, offset=int(pt_bv["byteOffset"])
+        ).reshape(200, 3)
+        np.testing.assert_allclose(glb_xyz[:, 0], ply_xyz[:, 0], atol=1e-6)
+        np.testing.assert_allclose(glb_xyz[:, 1], -ply_xyz[:, 1], atol=1e-6)
+        np.testing.assert_allclose(glb_xyz[:, 2], -ply_xyz[:, 2], atol=1e-6)
+
+        txt_pts = [
+            l for l in res_colmap.artifacts["colmap_points3d_txt"].read_text(encoding="utf-8").splitlines()
+            if l and not l.startswith("#")
+        ]
+        assert len(txt_pts) == 200
+        assert tuple(int(v) for v in txt_pts[0].split()[4:7]) == tuple(int(v) for v in ply_rgb[0])
 
     # 3. Missing checkpoint blocker + max_archive_bytes propagation in inspect()
     missing_pipe = VggtOmegaInferencePipeline(tmp_path / "nonexistent")
@@ -143,6 +236,37 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert not bad_out.exists()
         with pytest.raises(ValueError, match="frames_chunk_size"):
             pipe.reconstruct(img_dir, image_resolution=48, mode="max_size", frames_chunk_size=0)
+        with pytest.raises(ValueError, match="frustum_scale"):
+            pipe.reconstruct(
+                img_dir,
+                image_resolution=48,
+                mode="max_size",
+                output_dir=bad_out,
+                frustum_scale=0.0,
+            )
+        with pytest.raises(ValueError, match="colmap_space"):
+            pipe.reconstruct(
+                img_dir,
+                image_resolution=48,
+                mode="max_size",
+                output_dir=bad_out,
+                colmap_space="bogus",
+            )
+        bad_pre = VggtOmegaPreprocessedInput(
+            image_paths=(img_dir / "view_00.png",),
+            images_nhwc=np.zeros((1, 32, 32, 3), dtype=np.float32),
+            valid_masks=np.ones((1, 32, 32), dtype=np.bool_),
+            original_sizes=((32, 32),),
+            resized_sizes=((32, 32),),
+            processed_size=(32, 32),
+            patch_grid=(2, 2),
+            image_resolution=32,
+            mode="balanced",
+            crop_boxes_xyxy=((10, 0, 5, 32),),  # right <= left
+        )
+        with pytest.raises(ValueError, match="crop_boxes_xyxy"):
+            pipe.reconstruct(bad_pre, output_dir=bad_out, export_colmap=True)
+        assert not bad_out.exists()
 
     # 5. staged_unload=True cleans up weights if an exception happens mid-run outside `with`
     err_pipe = VggtOmegaInferencePipeline(weights_dir, precision="bf16", staged_unload=True)
@@ -288,6 +412,11 @@ def test_ply_edge_cases_and_calibration_nan_detection(tmp_path):
 
 def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, capsys):
     assert mlx_spatial.VggtOmegaInferencePipeline is VggtOmegaInferencePipeline
+    assert mlx_spatial.OPENCV_Y_DOWN == "opencv-y-down"
+    assert callable(mlx_spatial.export_vggt_omega_scene_glb)
+    assert callable(mlx_spatial.export_vggt_omega_colmap)
+    assert callable(mlx_spatial.remap_vggt_omega_intrinsics_for_colmap)
+    assert callable(mlx_spatial.select_vggt_omega_point_cloud)
 
     missing_root = tmp_path / "missing"
     assert vggt_omega_main(["validate", "--root", str(missing_root)]) == 1
@@ -409,12 +538,99 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
                 "--no-exif-transpose",
                 "--max-points",
                 "0",
+                "--align-to-frame0",
+                "--frustum-scale",
+                "0.08",
+                "--export-colmap",
+                "--colmap-space",
+                "processed",
                 "--output-dir",
                 str(tmp_path / "cli_out"),
                 "--json",
             ]
         )
         == 0
+    )
+    cli_out_json = json.loads(capsys.readouterr().out)
+    assert "scene_glb" in cli_out_json["artifacts"]
+    assert "colmap_sparse_dir" in cli_out_json["artifacts"]
+    assert cli_out_json["trace"]["glb_align_to_frame0"] is True
+    assert cli_out_json["trace"]["colmap_space"] == "processed"
+
+    assert (
+        vggt_omega_main(
+            [
+                "reconstruct",
+                str(img_dir),
+                "--root",
+                str(weights_dir),
+                "--resolution",
+                "48",
+                "--mode",
+                "max_size",
+                "--no-npz",
+                "--no-ply",
+                "--no-glb",
+                "--output-dir",
+                str(tmp_path / "cli_no_glb"),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    no_glb_json = json.loads(capsys.readouterr().out)
+    assert set(no_glb_json["artifacts"]) == {"cameras_json", "trace_json"}
+
+    assert (
+        vggt_omega_main(
+            [
+                "reconstruct",
+                str(img_dir),
+                "--root",
+                str(weights_dir),
+                "--resolution",
+                "48",
+                "--mode",
+                "max_size",
+                "--no-npz",
+                "--no-ply",
+                "--no-glb",
+                "--export-colmap",
+                "--output-dir",
+                str(tmp_path / "cli_colmap_only"),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    colmap_only_json = json.loads(capsys.readouterr().out)
+    assert set(colmap_only_json["artifacts"]) == {
+        "cameras_json",
+        "colmap_sparse_dir",
+        "colmap_cameras_txt",
+        "colmap_images_txt",
+        "colmap_points3d_txt",
+        "colmap_points3d_ply",
+        "trace_json",
+    }
+
+    with pytest.raises(SystemExit):
+        vggt_omega_main(
+            ["reconstruct", str(img_dir), "--root", str(weights_dir), "--export-colmap"]
+        )
+
+    assert (
+        vggt_omega_main(
+            [
+                "reconstruct",
+                str(img_dir),
+                "--root",
+                str(weights_dir),
+                "--frustum-scale",
+                "0",
+            ]
+        )
+        == 1
     )
     capsys.readouterr()
 

@@ -225,8 +225,10 @@ Main modules:
 - `vggt_omega_layers.py`: `mx.fast.layer_norm`, 2D RoPE with `normalize_coords="max"`, `SelfAttentionBlock`, separable NHWC bilinear resize, `pixel_shuffle_nhwc`, and DPT UV embeddings.
 - `vggt_omega_aggregator.py`: streaming DINOv3 patch encoder and 24-layer alternating frame/inter-frame aggregator with register-only bypass.
 - `vggt_omega_heads.py`: streaming `CameraHead` and pure NHWC `float32` DPT `DenseHead`.
-- `vggt_omega_geometry.py`: quaternion/matrix conversion, 9D pose decoding, SE(3) inversion, depth unprojection, and confidence masking.
-- `vggt_omega_export.py`: `cameras.json`, `scene.npz`, `trace.json`, and binary colored `.ply` point-cloud writers.
+- `vggt_omega_geometry.py`: quaternion/matrix conversion, 9D pose decoding, SE(3) inversion, depth unprojection, confidence masking, and COLMAP intrinsics remapping.
+- `vggt_omega_export.py`: `cameras.json`, `scene.npz`, `trace.json`, shared single-pass point selection, and binary colored `.ply` point-cloud writers.
+- `vggt_omega_scene_glb.py`: zero-dependency glTF 2.0 Scene `.glb` exporter combining linear-RGB colored point clouds with 3D Turbo-colored camera frustums.
+- `vggt_omega_colmap.py`: standard COLMAP sparse reconstruction exporter (`colmap/sparse/0/{cameras.txt,images.txt,points3D.txt,points3D.ply}`) for 3DGS and NeRF toolchains.
 - `vggt_omega_inference.py`: staged pipeline orchestration, optional `staged_unload` memory release, trace snapshots, and artifact export.
 - `vggt_omega_calibration.py`: zero-SSD sequential in-RAM KLD and 3D geometry calibration across precision candidates.
 
