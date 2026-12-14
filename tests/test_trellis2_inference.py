@@ -8,7 +8,9 @@ import numpy as np
 from PIL import Image
 
 import mlx_spatial
+import mlx_spatial.mlx_memory as mlx_memory
 import mlx_spatial.trellis2_inference as trellis2_inference
+from mlx_spatial.spatialkit import DecodedOVoxelHandoff, DecodedOVoxelInputs
 from mlx_spatial.trellis2_forward import Trellis2StageOutput
 from mlx_spatial.model_assets import TRELLIS2_ASSETS
 from mlx_spatial.trellis2_inference import (
@@ -759,7 +761,9 @@ def _patch_textured_glb_exact_slat_fixtures(
             else output.with_name("diagnostics.json")
         )
         diagnostics_path.write_text("{}", encoding="utf-8")
-        calls["decoded_dir"] = Path(decoded_dir)
+        calls["decoded_source"] = decoded_dir
+        if not isinstance(decoded_dir, (DecodedOVoxelInputs, DecodedOVoxelHandoff)):
+            calls["decoded_dir"] = Path(decoded_dir)
         calls["glb_output_path"] = Path(output_path)
         calls.update(kwargs)
         return SimpleNamespace(
@@ -804,6 +808,7 @@ def test_generate_textured_glb_valid_metadata_writes_textured_glb(tmp_path, monk
         output_path="outputs/trellis2/demo.glb",
         slat_steps=2,
         retain_trace_payloads=True,
+        save_decoded=True,
     )
 
     assert result.ready
@@ -883,6 +888,7 @@ def test_generate_textured_glb_spatialkit_failure_preserves_decoded_artifacts(tm
     result = Trellis2InferencePipeline(tmp_path / "trellis").generate_textured_glb(
         image,
         output_path="outputs/trellis2/demo.glb",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -926,6 +932,7 @@ def test_generate_textured_glb_spatialkit_oserror_is_structured_blocker(tmp_path
     result = Trellis2InferencePipeline(tmp_path / "trellis").generate_textured_glb(
         image,
         output_path="outputs/trellis2/demo.glb",
+        save_decoded=False,
     )
 
     assert not result.ready
@@ -933,6 +940,7 @@ def test_generate_textured_glb_spatialkit_oserror_is_structured_blocker(tmp_path
     assert result.trace.blocker.stage == "mesh-export"
     assert result.trace.blocker.operation == "export decoded TRELLIS.2 O-Voxel artifacts through SpatialKit"
     assert "filesystem unavailable" in result.trace.blocker.reason
+    assert "--save-decoded" in result.trace.blocker.next_slice
 
 
 def test_generate_textured_glb_fixture_writes_nonempty_glb(tmp_path, monkeypatch):
@@ -949,6 +957,7 @@ def test_generate_textured_glb_fixture_writes_nonempty_glb(tmp_path, monkeypatch
     result = Trellis2InferencePipeline(tmp_path / "trellis").generate_textured_glb(
         image,
         output_path="outputs/trellis2/demo.glb",
+        save_decoded=False,
     )
 
     output = tmp_path / "outputs/trellis2/demo.glb"
@@ -1056,6 +1065,7 @@ def test_generate_textured_glb_route_metadata_for_512(tmp_path, monkeypatch):
         image,
         output_path="outputs/trellis2/demo.glb",
         pipeline_type="512",
+        save_decoded=False,
     )
 
     assert result.ready
@@ -1085,6 +1095,7 @@ def test_generate_textured_glb_route_metadata_for_1536_cascade(tmp_path, monkeyp
         image,
         output_path="outputs/trellis2/demo.glb",
         pipeline_type="1536_cascade",
+        save_decoded=False,
     )
 
     assert result.ready
@@ -1097,6 +1108,87 @@ def test_generate_textured_glb_route_metadata_for_1536_cascade(tmp_path, monkeyp
     assert "conditioning_resolution=1024" in route_output.detail
     assert "final_decode_resolution=1536" in texture_output.detail
     assert calls["texture_model"] == "tex_slat_flow_model_1024"
+
+
+def test_generate_textured_glb_auto_uses_in_memory_above_64gb(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 128 * 1024**3)
+    _write_textured_trellis2_root(tmp_path / "trellis")
+    image = tmp_path / "image.png"
+    _write_rgba_foreground(image)
+    calls, _, _, _, _, _ = _patch_textured_glb_exact_slat_fixtures(
+        monkeypatch,
+        expected_pipeline_type="512",
+        expected_texture_model="tex_slat_flow_model_512",
+    )
+
+    result = Trellis2InferencePipeline(tmp_path / "trellis").generate_textured_glb(
+        image,
+        output_path="outputs/trellis2/demo.glb",
+        pipeline_type="512",
+    )
+
+    assert result.ready
+    assert "decoded-artifact-write" not in result.trace.completed_stages
+    assert isinstance(calls["decoded_source"], DecodedOVoxelHandoff)
+    assert calls["decoded_source"].inputs is None
+    assert "decoded_dir" not in calls
+    assert not (tmp_path / "outputs/trellis2/decoded").exists()
+    assert list((tmp_path / "outputs/trellis2").rglob("*.npz")) == []
+
+
+def test_generate_textured_glb_in_memory_bundle_error_returns_structured_blocker(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_textured_trellis2_root(tmp_path / "trellis")
+    image = tmp_path / "image.png"
+    _write_rgba_foreground(image)
+    _patch_textured_glb_exact_slat_fixtures(
+        monkeypatch,
+        expected_pipeline_type="512",
+        expected_texture_model="tex_slat_flow_model_512",
+    )
+
+    def boom(**_kwargs):
+        raise TypeError("invalid in-memory buffer")
+
+    monkeypatch.setattr(trellis2_inference, "build_in_memory_decoded_ovoxel", boom)
+
+    result = Trellis2InferencePipeline(tmp_path / "trellis").generate_textured_glb(
+        image,
+        output_path="outputs/trellis2/demo.glb",
+        pipeline_type="512",
+        save_decoded=False,
+    )
+
+    assert not result.ready
+    assert result.trace.blocker is not None
+    assert result.trace.blocker.stage == "mesh-export"
+    assert "invalid in-memory buffer" in result.trace.blocker.reason
+
+
+def test_generate_textured_glb_auto_persists_decoded_at_or_below_64gb(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * 1024**3)
+    _write_textured_trellis2_root(tmp_path / "trellis")
+    image = tmp_path / "image.png"
+    _write_rgba_foreground(image)
+    calls, _, _, _, _, _ = _patch_textured_glb_exact_slat_fixtures(
+        monkeypatch,
+        expected_pipeline_type="512",
+        expected_texture_model="tex_slat_flow_model_512",
+    )
+
+    result = Trellis2InferencePipeline(tmp_path / "trellis").generate_textured_glb(
+        image,
+        output_path="outputs/trellis2/demo.glb",
+        pipeline_type="512",
+    )
+
+    assert result.ready
+    assert "decoded-artifact-write" in result.trace.completed_stages
+    assert calls["decoded_dir"] == Path("outputs/trellis2/decoded")
+    assert (tmp_path / "outputs/trellis2/decoded/shape_decoder_fields.npz").is_file()
+    assert (tmp_path / "outputs/trellis2/decoded/texture_decoder_pbr.npz").is_file()
 
 
 def test_inference_helpers_are_public_exports():

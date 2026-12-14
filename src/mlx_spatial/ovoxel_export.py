@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
-    from .spatialkit import OVoxelGlbExportResult
+    from .spatialkit import DecodedOVoxelHandoff, DecodedOVoxelInputs, OVoxelGlbExportResult
 
 
 SpatialKitExporter = Callable[..., "OVoxelGlbExportResult"]
@@ -25,7 +25,7 @@ def load_spatialkit_exporter() -> tuple[SpatialKitExporter | None, str | None]:
 
 
 def export_ovoxel_glb(
-    decoded_dir: str | Path,
+    decoded_dir: str | Path | "DecodedOVoxelInputs" | "DecodedOVoxelHandoff",
     output: str | Path,
     *,
     texture_size: int,
@@ -34,7 +34,7 @@ def export_ovoxel_glb(
     diagnostics_path: str | Path | None = None,
     exporter: SpatialKitExporter | None = None,
 ) -> "OVoxelGlbExportResult":
-    """Export decoded O-Voxel artifacts with the production SpatialKit policy."""
+    """Export decoded O-Voxel artifacts or an in-memory bundle with the production SpatialKit policy."""
 
     for name, value in (
         ("texture_size", texture_size),

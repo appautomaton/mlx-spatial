@@ -529,6 +529,7 @@ class TestTrellis2TexturingPipeline:
             grid_size=16,
             slat_steps=1,
             glb_target_faces=100,
+            save_decoded=False,
         )
 
         assert not result.ready
@@ -537,6 +538,79 @@ class TestTrellis2TexturingPipeline:
         assert result.blocker.operation == "export decoded TRELLIS.2 O-Voxel artifacts through SpatialKit"
         assert result.blocker.reason == "mesh vertices must contain at least one vertex"
         assert not output_path.exists()
+
+    @pytest.mark.integration
+    def test_run_save_decoded_controls_disk_artifacts_and_success_trace(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+        import mlx_spatial.trellis2_texturing as trellis2_texturing
+        from mlx_spatial.spatialkit import DecodedOVoxelHandoff
+
+        root, dinov3_root, rmbg_root, img_path, mesh_path, _ = _write_fixture_outputs_root(tmp_path)
+        seen_sources = []
+
+        def fake_exporter(decoded_source, output_path, **kwargs):
+            seen_sources.append(decoded_source)
+            out = Path(output_path)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"glTF")
+            diag = out.with_name("diagnostics.json")
+            diag.write_text("{}", encoding="utf-8")
+            return SimpleNamespace(
+                glb=SimpleNamespace(path=out, format="glb", bytes_written=4, metadata={}),
+                diagnostics_path=diag,
+                diagnostics={"stages": {}},
+            )
+
+        monkeypatch.setattr(trellis2_texturing, "load_spatialkit_exporter", lambda: (fake_exporter, None))
+        pipeline = Trellis2TexturingPipeline(
+            root=root,
+            dino_root=dinov3_root,
+            rmbg_root=rmbg_root,
+        )
+
+        in_memory_out = tmp_path / "in_memory" / "model.glb"
+        in_memory_result = pipeline.run(
+            img_path,
+            mesh_path,
+            output_path=in_memory_out,
+            pipeline_type="1024",
+            seed=42,
+            grid_size=16,
+            slat_steps=1,
+            glb_target_faces=100,
+            save_decoded=False,
+        )
+        assert in_memory_result.ready
+        assert in_memory_result.trace is not None
+        assert "decoded-artifact-write" not in in_memory_result.trace.completed_stages
+        assert [item.name for item in in_memory_result.trace.outputs] == ["textured_glb"]
+        assert isinstance(seen_sources[0], DecodedOVoxelHandoff)
+        assert seen_sources[0].inputs is None
+        assert not (in_memory_out.parent / "decoded").exists()
+        assert list(in_memory_out.parent.rglob("*.npz")) == []
+
+        disk_out = tmp_path / "disk" / "model.glb"
+        disk_result = pipeline.run(
+            img_path,
+            mesh_path,
+            output_path=disk_out,
+            pipeline_type="1024",
+            seed=42,
+            grid_size=16,
+            slat_steps=1,
+            glb_target_faces=100,
+            save_decoded=True,
+        )
+        assert disk_result.ready
+        assert disk_result.trace is not None
+        assert "decoded-artifact-write" in disk_result.trace.completed_stages
+        assert [item.name for item in disk_result.trace.outputs] == [
+            "decoded_ovoxel_artifacts",
+            "textured_glb",
+        ]
+        assert Path(seen_sources[1]) == disk_out.parent / "decoded"
+        assert (disk_out.parent / "decoded" / "shape_decoder_fields.npz").is_file()
+        assert (disk_out.parent / "decoded" / "texture_decoder_pbr.npz").is_file()
 
     def test_run_missing_encoder_config_is_blocked(self, tmp_path):
         root = tmp_path / "weights/trellis2"

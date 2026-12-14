@@ -152,6 +152,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="coordinate chunk size for MLX NAF projected-feature sampling; default: %(default)s",
     )
     generate_parser.add_argument("--trace-output", type=Path, help="trace JSON path; default: <output-dir>/trace.json")
+    generate_parser.add_argument(
+        "--save-decoded",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="persist intermediate and decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+    )
 
     args = parser.parse_args(argv)
     root = _root_arg(args, fallback=args.global_root)
@@ -230,6 +236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             naf_coordinate_chunk_size=args.naf_coordinate_chunk_size,
             moge_root=args.moge_root,
             moge_memory_profile=args.moge_memory_profile,
+            save_decoded=args.save_decoded,
         )
         output_path = result.trace.output_path or Path("outputs/pixal3d/model.glb")
         trace_path = args.trace_output or output_path.with_name("trace.json")

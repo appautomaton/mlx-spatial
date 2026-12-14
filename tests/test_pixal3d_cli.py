@@ -60,3 +60,72 @@ def test_pixal3d_cli_generate_writes_trace_for_skeleton_boundary(tmp_path, capsy
     assert payload["completed_stages"] == ["input-image", "asset-validation", "pipeline-config"]
     assert payload["blocker"]["stage"] == "input-preprocessing"
     assert payload["metadata"]["stage_plan"]["actual_hr_resolution"] == 1024
+
+
+def test_pixal3d_cli_generate_forwards_save_decoded_flags(tmp_path, monkeypatch, capsys):
+    import mlx_spatial.pixal3d as pixal3d_cli
+
+    seen = []
+
+    class FakePipeline:
+        def __init__(self, root):
+            self.root = root
+
+        def generate(self, image, **kwargs):
+            seen.append(kwargs["save_decoded"])
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                ready=True,
+                artifacts=(),
+                trace=SimpleNamespace(
+                    root=self.root,
+                    image_path=image,
+                    completed_stages=("mesh-export",),
+                    pipeline_type="1024_cascade",
+                    manual_fov=0.2,
+                    seed=42,
+                    max_num_tokens=49152,
+                    output_path=tmp_path / "out" / "model.glb",
+                    blocker=None,
+                    metadata={},
+                ),
+            )
+
+    monkeypatch.setattr(pixal3d_cli, "Pixal3DInferencePipeline", FakePipeline)
+
+    base = [
+        "generate",
+        str(tmp_path / "input.png"),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--trace-output",
+        str(tmp_path / "trace.json"),
+    ]
+    assert pixal3d_main(base) == 0
+    assert pixal3d_main([*base, "--save-decoded"]) == 0
+    assert pixal3d_main([*base, "--no-save-decoded"]) == 0
+    capsys.readouterr()
+    assert seen == [None, True, False]
+
+
+def test_pixal3d_generate_script_forwards_save_decoded_flags(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "pixal3d" / "generate.py"
+    spec = importlib.util.spec_from_file_location("pixal3d_generate_script", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    captured = []
+    monkeypatch.setattr(module, "pixal3d_main", lambda cli_args: captured.append(list(cli_args)) or 0)
+
+    base = [str(tmp_path / "input.png"), "--output-dir", str(tmp_path / "out")]
+    assert module.main(base) == 0
+    assert module.main([*base, "--save-decoded"]) == 0
+    assert module.main([*base, "--no-save-decoded"]) == 0
+    assert "--save-decoded" not in captured[0] and "--no-save-decoded" not in captured[0]
+    assert "--save-decoded" in captured[1]
+    assert "--no-save-decoded" in captured[2]

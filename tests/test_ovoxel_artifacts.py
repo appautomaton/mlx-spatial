@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from mlx_spatial.ovoxel_artifacts import (
+    build_in_memory_decoded_ovoxel,
     write_decoded_ovoxel_shape_npz,
     write_decoded_ovoxel_texture_npz,
 )
@@ -72,3 +73,99 @@ def test_write_decoded_ovoxel_texture_npz_records_pbr_contract(tmp_path):
         "alpha",
     ]
     assert metadata["model_family"] == "trellis2"
+
+
+def test_build_in_memory_decoded_ovoxel_matches_contract_without_disk_writes(tmp_path):
+    decoded = build_in_memory_decoded_ovoxel(
+        shape_coordinates=mx.array([[0, 0, 1, 1], [0, 1, 0, 1]], dtype=mx.int32),
+        shape_fields=mx.ones((2, 7), dtype=mx.float32),
+        texture_coordinates=mx.array([[0, 0, 1, 1], [0, 1, 0, 1]], dtype=mx.int32),
+        texture_attributes=mx.full((2, 6), 0.5, dtype=mx.float32),
+        texture_spatial_shape=(2, 2, 2),
+        texture_batch_size=1,
+        texture_decode_resolution=512,
+        texture_voxel_size=1.0 / 512.0,
+        shape_subdivisions=(mx.zeros((2, 8), dtype=mx.float32),),
+        shape_metadata={"model_family": "trellis2", "source_coordinate_system": "trellis-z-up"},
+        texture_metadata={"model_family": "trellis2", "source_coordinate_system": "trellis-z-up"},
+    )
+
+    assert list(tmp_path.iterdir()) == []
+    assert decoded.shape_coordinates.shape == (2, 4)
+    assert decoded.shape_coordinates.dtype == np.int32
+    assert decoded.shape_fields.shape == (2, 7)
+    assert decoded.shape_fields.dtype == np.float32
+    assert decoded.texture_coordinates.shape == (2, 4)
+    assert decoded.texture_attributes.shape == (2, 6)
+    assert decoded.texture_spatial_shape == (2, 2, 2)
+    assert decoded.texture_batch_size == 1
+    assert decoded.texture_decode_resolution == 512
+    assert decoded.texture_voxel_size == pytest.approx(1.0 / 512.0)
+    assert decoded.shape_metadata["stage"] == "shape_decoder_fields"
+    assert decoded.shape_metadata["subdivision_shapes"] == ((2, 8),)
+    assert decoded.texture_metadata["stage"] == "texture_decoder_pbr"
+    assert decoded.contracts["shape"]["token_count"] == 2
+    assert decoded.contracts["texture"]["token_count"] == 2
+
+
+def test_build_in_memory_decoded_ovoxel_accepts_bfloat16_and_rejects_bad_coords_or_scalars():
+    decoded = build_in_memory_decoded_ovoxel(
+        shape_coordinates=mx.array([[0, 0, 1, 1], [0, 1, 0, 1]], dtype=mx.int32),
+        shape_fields=mx.ones((2, 7), dtype=mx.bfloat16),
+        texture_coordinates=mx.array([[0, 0, 1, 1], [0, 1, 0, 1]], dtype=mx.int32),
+        texture_attributes=mx.full((2, 6), 0.5, dtype=mx.bfloat16),
+        texture_spatial_shape=(2, 2, 2),
+        texture_batch_size=1,
+        texture_decode_resolution=512,
+        texture_voxel_size=1.0 / 512.0,
+    )
+    assert decoded.shape_fields.dtype == np.float32
+    assert decoded.texture_attributes.dtype == np.float32
+
+    with pytest.raises(ValueError, match="integer dtype"):
+        build_in_memory_decoded_ovoxel(
+            shape_coordinates=np.array([[0.9, 1.9, 2.9, 3.9]], dtype=np.float32),
+            shape_fields=np.ones((1, 7), dtype=np.float32),
+            texture_coordinates=np.array([[0, 0, 0, 0]], dtype=np.int32),
+            texture_attributes=np.ones((1, 6), dtype=np.float32),
+            texture_spatial_shape=(2, 2, 2),
+            texture_batch_size=1,
+            texture_decode_resolution=512,
+            texture_voxel_size=1.0 / 512.0,
+        )
+
+    with pytest.raises(ValueError, match="exceed int32 range"):
+        build_in_memory_decoded_ovoxel(
+            shape_coordinates=np.array([[0, 2**32, 0, 0]], dtype=np.int64),
+            shape_fields=np.ones((1, 7), dtype=np.float32),
+            texture_coordinates=np.array([[0, 0, 0, 0]], dtype=np.int32),
+            texture_attributes=np.ones((1, 6), dtype=np.float32),
+            texture_spatial_shape=(2, 2, 2),
+            texture_batch_size=1,
+            texture_decode_resolution=512,
+            texture_voxel_size=1.0 / 512.0,
+        )
+
+    with pytest.raises(ValueError, match="decode_resolution must be positive"):
+        build_in_memory_decoded_ovoxel(
+            shape_coordinates=np.array([[0, 0, 0, 0]], dtype=np.int32),
+            shape_fields=np.ones((1, 7), dtype=np.float32),
+            texture_coordinates=np.array([[0, 0, 0, 0]], dtype=np.int32),
+            texture_attributes=np.ones((1, 6), dtype=np.float32),
+            texture_spatial_shape=(2, 2, 2),
+            texture_batch_size=1,
+            texture_decode_resolution=0,
+            texture_voxel_size=0.5,
+        )
+
+    with pytest.raises(ValueError, match="voxel_size must be positive and finite"):
+        build_in_memory_decoded_ovoxel(
+            shape_coordinates=np.array([[0, 0, 0, 0]], dtype=np.int32),
+            shape_fields=np.ones((1, 7), dtype=np.float32),
+            texture_coordinates=np.array([[0, 0, 0, 0]], dtype=np.int32),
+            texture_attributes=np.ones((1, 6), dtype=np.float32),
+            texture_spatial_shape=(2, 2, 2),
+            texture_batch_size=1,
+            texture_decode_resolution=2,
+            texture_voxel_size=-0.5,
+        )

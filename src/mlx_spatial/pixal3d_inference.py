@@ -4,16 +4,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import numpy as np
 
+if TYPE_CHECKING:
+    from .spatialkit import DecodedOVoxelHandoff, DecodedOVoxelInputs
+
 from .inference_timing import StageTimer
 from .model_assets import DINOv3_VITL16_ASSETS
-from .mlx_memory import clear_mlx_cache, mlx_memory_snapshot
+from .mlx_memory import (
+    clear_mlx_cache,
+    mlx_memory_snapshot,
+    should_persist_decoded_ovoxel_artifacts,
+)
 from .naf import NAF_DEFAULT_ROOT, load_naf_tensors, naf_conversion_command, prepare_naf_image_tensor, project_naf_features_at_points
-from .ovoxel_artifacts import write_decoded_ovoxel_shape_npz, write_decoded_ovoxel_texture_npz
+from .ovoxel_artifacts import (
+    build_in_memory_decoded_ovoxel,
+    write_decoded_ovoxel_shape_npz,
+    write_decoded_ovoxel_texture_npz,
+)
 from .ovoxel_export import (
     OVOXEL_DEFAULT_TARGET_FACES,
     export_ovoxel_glb,
@@ -162,14 +173,17 @@ class Pixal3DInferencePipeline:
         shape_hr_naf_feature_map: mx.array | None = None,
         texture_naf_feature_map: mx.array | None = None,
         background_remover: Pixal3DBackgroundRemover | None = None,
+        save_decoded: bool | None = None,
     ) -> Pixal3DGenerationResult:
         """Validate Pixal3D inputs and return the current execution boundary."""
 
         image_path = Path(image)
         completed: list[str] = []
+        written_artifacts: list[Path] = []
         output_path = _resolve_output_path(image_path, output=output, output_dir=output_dir)
         artifact_dir = output_path.parent
         decoded_dir = artifact_dir / "decoded"
+        persist_decoded = should_persist_decoded_ovoxel_artifacts(save_decoded)
         timer = StageTimer()
         metadata = {
             "memory_before": mlx_memory_snapshot().as_dict(),
@@ -183,6 +197,9 @@ class Pixal3DInferencePipeline:
                 "simplify_backend": "mlx-qem",
                 "remesh": True,
                 "texture_postprocess": "telea",
+                "save_decoded_requested": save_decoded,
+                "persist_decoded_artifacts": persist_decoded,
+                "decoded_storage_mode": "disk" if persist_decoded else "in_memory",
             },
             "naf_options": {
                 "naf_root": str(naf_root) if naf_root is not None else None,
@@ -862,20 +879,23 @@ class Pixal3DInferencePipeline:
             )
         completed.append("projection-conditioning:ss")
         timer.end("projection-conditioning:ss", ss_projection_started)
-        projection_artifact = write_pixal3d_projection_npz(
-            artifact_dir / "sparse_projection.npz",
-            ss_conditioning,
-            metadata={
-                "pipeline_type": pipeline_type,
-                "manual_fov": manual_fov,
-                "camera_distance": camera.distance,
-                "mesh_scale": camera.mesh_scale,
-                "seed": seed,
-            },
-        )
-        completed.append("artifact:sparse_projection")
-        metadata["artifact_paths"] = [projection_artifact.path]
-        metadata["projection_artifact"] = projection_artifact
+        projection_artifact = None
+        if persist_decoded:
+            projection_artifact = write_pixal3d_projection_npz(
+                artifact_dir / "sparse_projection.npz",
+                ss_conditioning,
+                metadata={
+                    "pipeline_type": pipeline_type,
+                    "manual_fov": manual_fov,
+                    "camera_distance": camera.distance,
+                    "mesh_scale": camera.mesh_scale,
+                    "seed": seed,
+                },
+            )
+            completed.append("artifact:sparse_projection")
+            written_artifacts.append(projection_artifact.path)
+            metadata["artifact_paths"] = list(written_artifacts)
+            metadata["projection_artifact"] = projection_artifact
 
         sparse_flow_started = timer.begin()
         sparse_flow_model = _pixal3d_model_asset(config.models, "sparse_structure_flow_model")
@@ -915,7 +935,7 @@ class Pixal3DInferencePipeline:
                     "checkpoint_path": sparse_flow_model.checkpoint_path,
                 },
                 metadata=metadata,
-                artifacts=(projection_artifact.path,),
+                artifacts=tuple(written_artifacts),
             )
 
         metadata["sparse_flow"] = {
@@ -943,7 +963,7 @@ class Pixal3DInferencePipeline:
                     "checkpoint_path": sparse_flow_model.checkpoint_path,
                 },
                 metadata=metadata,
-                artifacts=(projection_artifact.path,),
+                artifacts=tuple(written_artifacts),
             )
         completed.append("sparse-structure-flow")
         timer.end("sparse-structure-flow", sparse_flow_started)
@@ -976,7 +996,7 @@ class Pixal3DInferencePipeline:
                     "checkpoint_path": sparse_decoder_model.checkpoint_path,
                 },
                 metadata=metadata,
-                artifacts=(projection_artifact.path,),
+                artifacts=tuple(written_artifacts),
             )
 
         metadata["sparse_decoder"] = {
@@ -990,26 +1010,29 @@ class Pixal3DInferencePipeline:
         if decoder_probe.coordinates is not None and decoder_probe.coordinates_shape is not None and decoder_probe.coordinates_shape[0] > 0:
             timer.end("sparse-structure-decoding", sparse_decoder_started)
             completed.append("sparse-structure-decoding")
-            sparse_structure_artifact = write_pixal3d_sparse_structure_npz(
-                artifact_dir / "sparse_structure.npz",
-                decoder_probe.coordinates,
-                decoded_shape=decoder_probe.decoded_shape or (),
-                target_resolution=decoder_probe.target_resolution or sparse_structure_target_resolution(pipeline_type),
-                metadata={
-                    "model_family": "pixal3d",
-                    "source_coordinate_system": "gltf-y-up",
-                    "pipeline_type": pipeline_type,
-                    "manual_fov": manual_fov,
-                    "seed": seed,
-                    "sparse_flow_model": sparse_flow_model.key,
-                    "sparse_decoder_model": sparse_decoder_model.key,
-                    "sparse_latent_shape": decoder_probe.latent_shape,
-                    "blocker_next_target": "shape-projection-conditioning",
-                },
-            )
-            completed.append("artifact:sparse_structure")
-            metadata["artifact_paths"] = [projection_artifact.path, sparse_structure_artifact.path]
-            metadata["sparse_structure_artifact"] = sparse_structure_artifact
+            sparse_structure_artifact = None
+            if persist_decoded:
+                sparse_structure_artifact = write_pixal3d_sparse_structure_npz(
+                    artifact_dir / "sparse_structure.npz",
+                    decoder_probe.coordinates,
+                    decoded_shape=decoder_probe.decoded_shape or (),
+                    target_resolution=decoder_probe.target_resolution or sparse_structure_target_resolution(pipeline_type),
+                    metadata={
+                        "model_family": "pixal3d",
+                        "source_coordinate_system": "gltf-y-up",
+                        "pipeline_type": pipeline_type,
+                        "manual_fov": manual_fov,
+                        "seed": seed,
+                        "sparse_flow_model": sparse_flow_model.key,
+                        "sparse_decoder_model": sparse_decoder_model.key,
+                        "sparse_latent_shape": decoder_probe.latent_shape,
+                        "blocker_next_target": "shape-projection-conditioning",
+                    },
+                )
+                completed.append("artifact:sparse_structure")
+                written_artifacts.append(sparse_structure_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["sparse_structure_artifact"] = sparse_structure_artifact
             del sparse_probe, sparse_config, decoder_config, ss_conditioning
             _release_pixal3d_mlx_stage_memory(metadata, "after_sparse_structure")
 
@@ -1068,7 +1091,7 @@ class Pixal3DInferencePipeline:
                             naf_blocker.reason,
                             naf_blocker.metadata,
                             metadata=metadata,
-                            artifacts=(projection_artifact.path, sparse_structure_artifact.path),
+                            artifacts=tuple(written_artifacts),
                         )
                 else:
                     metadata["memory_after"] = mlx_memory_snapshot().as_dict()
@@ -1086,7 +1109,7 @@ class Pixal3DInferencePipeline:
                         shape_conditioning.blocker.reason,
                         shape_conditioning.blocker.metadata,
                         metadata=metadata,
-                        artifacts=(projection_artifact.path, sparse_structure_artifact.path),
+                        artifacts=tuple(written_artifacts),
                     )
             if shape_conditioning.blocker is not None and shape_projected is None:
                 metadata["memory_after"] = mlx_memory_snapshot().as_dict()
@@ -1104,7 +1127,7 @@ class Pixal3DInferencePipeline:
                     shape_conditioning.blocker.reason,
                     shape_conditioning.blocker.metadata,
                     metadata=metadata,
-                    artifacts=(projection_artifact.path, sparse_structure_artifact.path),
+                    artifacts=tuple(written_artifacts),
                 )
             completed.append("projection-conditioning:shape_512")
             timer.end("projection-conditioning:shape_512", shape_lr_projection_started)
@@ -1157,7 +1180,7 @@ class Pixal3DInferencePipeline:
                         "checkpoint_path": shape_slat_model.checkpoint_path,
                     },
                     metadata=metadata,
-                    artifacts=(projection_artifact.path, sparse_structure_artifact.path),
+                    artifacts=tuple(written_artifacts),
                 )
 
             metadata["shape_slat_lr"] = {
@@ -1187,7 +1210,7 @@ class Pixal3DInferencePipeline:
                         "checkpoint_path": shape_slat_model.checkpoint_path,
                     },
                     metadata=metadata,
-                    artifacts=(projection_artifact.path, sparse_structure_artifact.path),
+                    artifacts=tuple(written_artifacts),
                 )
 
             timer.end("shape-slat-sampling:512", shape_slat_lr_started)
@@ -1196,27 +1219,32 @@ class Pixal3DInferencePipeline:
                 config.shape_slat_normalization,
                 name="shape_slat",
             )
-            shape_slat_artifact = write_pixal3d_shape_slat_npz(
-                artifact_dir / "shape_slat_lr.npz",
-                decoder_probe.coordinates,
-                shape_features,
-                metadata={
-                    "model_family": "pixal3d",
-                    "source_coordinate_system": "gltf-y-up",
-                    "pipeline_type": pipeline_type,
-                    "manual_fov": manual_fov,
-                    "seed": seed,
-                    "shape_slat_model": shape_slat_model.key,
-                    "shape_slat_config_path": shape_slat_model.config_path,
-                    "shape_slat_checkpoint_path": shape_slat_model.checkpoint_path,
-                    "sparse_structure_artifact": str(sparse_structure_artifact.path),
-                    "blocker_next_target": "shape-slat-cascade",
-                },
-            )
             completed.append("shape-slat-sampling:512")
-            completed.append("artifact:shape_slat_lr")
-            metadata["artifact_paths"] = [projection_artifact.path, sparse_structure_artifact.path, shape_slat_artifact.path]
-            metadata["shape_slat_lr_artifact"] = shape_slat_artifact
+            shape_slat_artifact = None
+            if persist_decoded:
+                shape_slat_artifact = write_pixal3d_shape_slat_npz(
+                    artifact_dir / "shape_slat_lr.npz",
+                    decoder_probe.coordinates,
+                    shape_features,
+                    metadata={
+                        "model_family": "pixal3d",
+                        "source_coordinate_system": "gltf-y-up",
+                        "pipeline_type": pipeline_type,
+                        "manual_fov": manual_fov,
+                        "seed": seed,
+                        "shape_slat_model": shape_slat_model.key,
+                        "shape_slat_config_path": shape_slat_model.config_path,
+                        "shape_slat_checkpoint_path": shape_slat_model.checkpoint_path,
+                        "sparse_structure_artifact": str(sparse_structure_artifact.path)
+                        if sparse_structure_artifact is not None
+                        else None,
+                        "blocker_next_target": "shape-slat-cascade",
+                    },
+                )
+                completed.append("artifact:shape_slat_lr")
+                written_artifacts.append(shape_slat_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["shape_slat_lr_artifact"] = shape_slat_artifact
             del shape_probe, shape_conditioning, shape_projected, shape_slat_config, shape_lr_naf_feature_map
             _release_pixal3d_mlx_stage_memory(metadata, "after_shape_slat_lr")
             shape_slat_upsample_started = timer.begin()
@@ -1258,7 +1286,7 @@ class Pixal3DInferencePipeline:
                         "hr_selection_max_num_tokens": max_num_tokens,
                     },
                     metadata=metadata,
-                    artifacts=(projection_artifact.path, sparse_structure_artifact.path, shape_slat_artifact.path),
+                    artifacts=tuple(written_artifacts),
                 )
 
             timer.end("shape-slat-cascade:upsample", shape_slat_upsample_started)
@@ -1274,34 +1302,34 @@ class Pixal3DInferencePipeline:
                 "max_num_tokens": hr_selection.max_num_tokens,
                 "shape_upsample_token_limit": int(shape_upsample_token_limit),
             }
-            shape_hr_coordinates_artifact = write_pixal3d_shape_hr_coordinates_npz(
-                artifact_dir / "shape_slat_hr_coordinates.npz",
-                hr_selection.coordinates,
-                requested_hr_resolution=hr_selection.requested_hr_resolution,
-                actual_hr_resolution=hr_selection.actual_hr_resolution,
-                actual_hr_grid_resolution=hr_selection.actual_hr_grid_resolution,
-                max_num_tokens=hr_selection.max_num_tokens,
-                raw_upsampled_shape=shape_upsample.output_coordinate_shape,
-                metadata={
-                    "pipeline_type": pipeline_type,
-                    "manual_fov": manual_fov,
-                    "seed": seed,
-                    "shape_decoder_model": shape_decoder_model.key,
-                    "shape_decoder_config_path": shape_decoder_model.config_path,
-                    "shape_decoder_checkpoint_path": shape_decoder_model.checkpoint_path,
-                    "shape_slat_lr_artifact": str(shape_slat_artifact.path),
-                    "blocker_next_target": "shape-hr-projection-conditioning",
-                },
-            )
             completed.append("shape-slat-cascade:upsample")
-            completed.append("artifact:shape_slat_hr_coordinates")
-            metadata["artifact_paths"] = [
-                projection_artifact.path,
-                sparse_structure_artifact.path,
-                shape_slat_artifact.path,
-                shape_hr_coordinates_artifact.path,
-            ]
-            metadata["shape_slat_hr_coordinates_artifact"] = shape_hr_coordinates_artifact
+            shape_hr_coordinates_artifact = None
+            if persist_decoded:
+                shape_hr_coordinates_artifact = write_pixal3d_shape_hr_coordinates_npz(
+                    artifact_dir / "shape_slat_hr_coordinates.npz",
+                    hr_selection.coordinates,
+                    requested_hr_resolution=hr_selection.requested_hr_resolution,
+                    actual_hr_resolution=hr_selection.actual_hr_resolution,
+                    actual_hr_grid_resolution=hr_selection.actual_hr_grid_resolution,
+                    max_num_tokens=hr_selection.max_num_tokens,
+                    raw_upsampled_shape=shape_upsample.output_coordinate_shape,
+                    metadata={
+                        "pipeline_type": pipeline_type,
+                        "manual_fov": manual_fov,
+                        "seed": seed,
+                        "shape_decoder_model": shape_decoder_model.key,
+                        "shape_decoder_config_path": shape_decoder_model.config_path,
+                        "shape_decoder_checkpoint_path": shape_decoder_model.checkpoint_path,
+                        "shape_slat_lr_artifact": str(shape_slat_artifact.path)
+                        if shape_slat_artifact is not None
+                        else None,
+                        "blocker_next_target": "shape-hr-projection-conditioning",
+                    },
+                )
+                completed.append("artifact:shape_slat_hr_coordinates")
+                written_artifacts.append(shape_hr_coordinates_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["shape_slat_hr_coordinates_artifact"] = shape_hr_coordinates_artifact
             del shape_upsample, shape_features, decoder_probe
             _release_pixal3d_mlx_stage_memory(metadata, "after_shape_hr_coordinates")
 
@@ -1326,12 +1354,7 @@ class Pixal3DInferencePipeline:
                     dino_blocker.reason,
                     dino_blocker.metadata,
                     metadata=metadata,
-                    artifacts=(
-                        projection_artifact.path,
-                        sparse_structure_artifact.path,
-                        shape_slat_artifact.path,
-                        shape_hr_coordinates_artifact.path,
-                    ),
+                    artifacts=tuple(written_artifacts),
                 )
             projection_hidden_states_hr = dino_hidden_states_by_size[shape_hr_stage.image_size]
             shape_hr_projection_started = timer.begin()
@@ -1389,12 +1412,7 @@ class Pixal3DInferencePipeline:
                             naf_blocker.reason,
                             naf_blocker.metadata,
                             metadata=metadata,
-                            artifacts=(
-                                projection_artifact.path,
-                                sparse_structure_artifact.path,
-                                shape_slat_artifact.path,
-                                shape_hr_coordinates_artifact.path,
-                            ),
+                            artifacts=tuple(written_artifacts),
                         )
                 else:
                     metadata["memory_after"] = mlx_memory_snapshot().as_dict()
@@ -1412,12 +1430,7 @@ class Pixal3DInferencePipeline:
                         shape_hr_conditioning.blocker.reason,
                         shape_hr_conditioning.blocker.metadata,
                         metadata=metadata,
-                        artifacts=(
-                            projection_artifact.path,
-                            sparse_structure_artifact.path,
-                            shape_slat_artifact.path,
-                            shape_hr_coordinates_artifact.path,
-                        ),
+                        artifacts=tuple(written_artifacts),
                     )
             completed.append("projection-conditioning:shape_1024")
             timer.end("projection-conditioning:shape_1024", shape_hr_projection_started)
@@ -1470,12 +1483,7 @@ class Pixal3DInferencePipeline:
                         "checkpoint_path": shape_hr_slat_model.checkpoint_path,
                     },
                     metadata=metadata,
-                    artifacts=(
-                        projection_artifact.path,
-                        sparse_structure_artifact.path,
-                        shape_slat_artifact.path,
-                        shape_hr_coordinates_artifact.path,
-                    ),
+                    artifacts=tuple(written_artifacts),
                 )
 
             metadata["shape_slat_hr"] = {
@@ -1505,12 +1513,7 @@ class Pixal3DInferencePipeline:
                         "checkpoint_path": shape_hr_slat_model.checkpoint_path,
                     },
                     metadata=metadata,
-                    artifacts=(
-                        projection_artifact.path,
-                        sparse_structure_artifact.path,
-                        shape_slat_artifact.path,
-                        shape_hr_coordinates_artifact.path,
-                    ),
+                    artifacts=tuple(written_artifacts),
                 )
 
             timer.end("shape-slat-sampling:1024", shape_slat_hr_started)
@@ -1519,34 +1522,33 @@ class Pixal3DInferencePipeline:
                 config.shape_slat_normalization,
                 name="shape_slat_hr",
             )
-            shape_hr_slat_artifact = write_pixal3d_shape_slat_npz(
-                artifact_dir / "shape_slat_hr.npz",
-                hr_selection.coordinates,
-                shape_hr_features,
-                metadata={
-                    "stage": "shape_slat_hr",
-                    "pipeline_type": pipeline_type,
-                    "manual_fov": manual_fov,
-                    "seed": seed,
-                    "shape_slat_model": shape_hr_slat_model.key,
-                    "shape_slat_config_path": shape_hr_slat_model.config_path,
-                    "shape_slat_checkpoint_path": shape_hr_slat_model.checkpoint_path,
-                    "shape_slat_hr_coordinates_artifact": str(shape_hr_coordinates_artifact.path),
-                    "actual_hr_resolution": hr_selection.actual_hr_resolution,
-                    "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
-                    "blocker_next_target": "texture-projection-conditioning",
-                },
-            )
             completed.append("shape-slat-sampling:1024")
-            completed.append("artifact:shape_slat_hr")
-            metadata["artifact_paths"] = [
-                projection_artifact.path,
-                sparse_structure_artifact.path,
-                shape_slat_artifact.path,
-                shape_hr_coordinates_artifact.path,
-                shape_hr_slat_artifact.path,
-            ]
-            metadata["shape_slat_hr_artifact"] = shape_hr_slat_artifact
+            shape_hr_slat_artifact = None
+            if persist_decoded:
+                shape_hr_slat_artifact = write_pixal3d_shape_slat_npz(
+                    artifact_dir / "shape_slat_hr.npz",
+                    hr_selection.coordinates,
+                    shape_hr_features,
+                    metadata={
+                        "stage": "shape_slat_hr",
+                        "pipeline_type": pipeline_type,
+                        "manual_fov": manual_fov,
+                        "seed": seed,
+                        "shape_slat_model": shape_hr_slat_model.key,
+                        "shape_slat_config_path": shape_hr_slat_model.config_path,
+                        "shape_slat_checkpoint_path": shape_hr_slat_model.checkpoint_path,
+                        "shape_slat_hr_coordinates_artifact": str(shape_hr_coordinates_artifact.path)
+                        if shape_hr_coordinates_artifact is not None
+                        else None,
+                        "actual_hr_resolution": hr_selection.actual_hr_resolution,
+                        "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
+                        "blocker_next_target": "texture-projection-conditioning",
+                    },
+                )
+                completed.append("artifact:shape_slat_hr")
+                written_artifacts.append(shape_hr_slat_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["shape_slat_hr_artifact"] = shape_hr_slat_artifact
             del shape_hr_probe, shape_hr_conditioning, shape_hr_projected, shape_hr_slat_config, shape_hr_naf_feature_map
             _release_pixal3d_mlx_stage_memory(metadata, "after_shape_slat_hr")
             texture_stage = pixal3d_stage_with_grid_resolution(
@@ -1608,13 +1610,7 @@ class Pixal3DInferencePipeline:
                             naf_blocker.reason,
                             naf_blocker.metadata,
                             metadata=metadata,
-                            artifacts=(
-                                projection_artifact.path,
-                                sparse_structure_artifact.path,
-                                shape_slat_artifact.path,
-                                shape_hr_coordinates_artifact.path,
-                                shape_hr_slat_artifact.path,
-                            ),
+                            artifacts=tuple(written_artifacts),
                         )
                 else:
                     metadata["memory_after"] = mlx_memory_snapshot().as_dict()
@@ -1632,13 +1628,7 @@ class Pixal3DInferencePipeline:
                         texture_conditioning.blocker.reason,
                         texture_conditioning.blocker.metadata,
                         metadata=metadata,
-                        artifacts=(
-                            projection_artifact.path,
-                            sparse_structure_artifact.path,
-                            shape_slat_artifact.path,
-                            shape_hr_coordinates_artifact.path,
-                            shape_hr_slat_artifact.path,
-                        ),
+                        artifacts=tuple(written_artifacts),
                     )
             completed.append("projection-conditioning:tex_1024")
             timer.end("projection-conditioning:tex_1024", texture_projection_started)
@@ -1700,13 +1690,7 @@ class Pixal3DInferencePipeline:
                         "checkpoint_path": texture_slat_model.checkpoint_path,
                     },
                     metadata=metadata,
-                    artifacts=(
-                        projection_artifact.path,
-                        sparse_structure_artifact.path,
-                        shape_slat_artifact.path,
-                        shape_hr_coordinates_artifact.path,
-                        shape_hr_slat_artifact.path,
-                    ),
+                    artifacts=tuple(written_artifacts),
                 )
 
             metadata["texture_slat"].update(
@@ -1740,13 +1724,7 @@ class Pixal3DInferencePipeline:
                         "checkpoint_path": texture_slat_model.checkpoint_path,
                     },
                     metadata=metadata,
-                    artifacts=(
-                        projection_artifact.path,
-                        sparse_structure_artifact.path,
-                        shape_slat_artifact.path,
-                        shape_hr_coordinates_artifact.path,
-                        shape_hr_slat_artifact.path,
-                    ),
+                    artifacts=tuple(written_artifacts),
                 )
 
             timer.end("texture-slat-sampling:1024", texture_slat_started)
@@ -1755,42 +1733,33 @@ class Pixal3DInferencePipeline:
                 config.texture_slat_normalization,
                 name="texture_slat",
             )
-            texture_slat_artifact = write_pixal3d_texture_slat_npz(
-                artifact_dir / "texture_slat.npz",
-                hr_selection.coordinates,
-                texture_features,
-                metadata={
-                    "pipeline_type": pipeline_type,
-                    "manual_fov": manual_fov,
-                    "seed": seed,
-                    "texture_slat_model": texture_slat_model.key,
-                    "texture_slat_config_path": texture_slat_model.config_path,
-                    "texture_slat_checkpoint_path": texture_slat_model.checkpoint_path,
-                    "shape_slat_hr_artifact": str(shape_hr_slat_artifact.path),
-                    "actual_hr_resolution": hr_selection.actual_hr_resolution,
-                    "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
-                    "blocker_next_target": "latent-decoding",
-                },
-            )
             completed.append("texture-slat-sampling:1024")
-            completed.append("artifact:texture_slat")
-            metadata["artifact_paths"] = [
-                projection_artifact.path,
-                sparse_structure_artifact.path,
-                shape_slat_artifact.path,
-                shape_hr_coordinates_artifact.path,
-                shape_hr_slat_artifact.path,
-                texture_slat_artifact.path,
-            ]
-            metadata["texture_slat_artifact"] = texture_slat_artifact
-            texture_slat_artifacts = (
-                projection_artifact.path,
-                sparse_structure_artifact.path,
-                shape_slat_artifact.path,
-                shape_hr_coordinates_artifact.path,
-                shape_hr_slat_artifact.path,
-                texture_slat_artifact.path,
-            )
+            texture_slat_artifact = None
+            if persist_decoded:
+                texture_slat_artifact = write_pixal3d_texture_slat_npz(
+                    artifact_dir / "texture_slat.npz",
+                    hr_selection.coordinates,
+                    texture_features,
+                    metadata={
+                        "pipeline_type": pipeline_type,
+                        "manual_fov": manual_fov,
+                        "seed": seed,
+                        "texture_slat_model": texture_slat_model.key,
+                        "texture_slat_config_path": texture_slat_model.config_path,
+                        "texture_slat_checkpoint_path": texture_slat_model.checkpoint_path,
+                        "shape_slat_hr_artifact": str(shape_hr_slat_artifact.path)
+                        if shape_hr_slat_artifact is not None
+                        else None,
+                        "actual_hr_resolution": hr_selection.actual_hr_resolution,
+                        "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
+                        "blocker_next_target": "latent-decoding",
+                    },
+                )
+                completed.append("artifact:texture_slat")
+                written_artifacts.append(texture_slat_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["texture_slat_artifact"] = texture_slat_artifact
+            texture_slat_artifacts = tuple(written_artifacts)
             del (
                 texture_probe,
                 texture_conditioning,
@@ -1799,7 +1768,14 @@ class Pixal3DInferencePipeline:
                 texture_naf_feature_map,
                 shape_hr_features_for_texture,
             )
-            del dino_hidden_states_by_size, dino_sources_by_size, naf_tensors, naf_image_cache
+            del (
+                dino_hidden_states_by_size,
+                dino_sources_by_size,
+                naf_tensors,
+                naf_image_cache,
+                projection_hidden_states_512,
+                projection_hidden_states_hr,
+            )
             _release_pixal3d_mlx_stage_memory(metadata, "after_texture_slat")
 
             shape_decoder_started = timer.begin()
@@ -1851,56 +1827,66 @@ class Pixal3DInferencePipeline:
                 "decoder_token_limit": shape_decode.probe.reference_token_limit,
                 "hr_selection_max_num_tokens": max_num_tokens,
             }
-            shape_artifact_write_started = timer.begin()
-            try:
-                shape_decoder_artifact = write_decoded_ovoxel_shape_npz(
-                    decoded_dir / "shape_decoder_fields.npz",
-                    shape_decode.coordinates,
-                    shape_decode.fields,
-                    subdivisions=shape_decode.subdivisions,
-                    metadata={
-                        "model_family": "pixal3d",
-                        "source_coordinate_system": "gltf-y-up",
-                        "pipeline_type": pipeline_type,
-                        "manual_fov": manual_fov,
-                        "seed": seed,
-                        "shape_decoder_model": shape_decoder_model.key,
-                        "shape_decoder_config_path": shape_decoder_model.config_path,
-                        "shape_decoder_checkpoint_path": shape_decoder_model.checkpoint_path,
-                        "shape_slat_hr_artifact": str(shape_hr_slat_artifact.path),
-                        "texture_slat_artifact": str(texture_slat_artifact.path),
-                        "actual_hr_resolution": hr_selection.actual_hr_resolution,
-                        "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
-                        "decoder_token_limit": shape_decode.probe.reference_token_limit,
-                        "hr_selection_max_num_tokens": max_num_tokens,
-                        "blocker_next_target": "texture-decoder",
-                    },
-                )
-            except (OSError, ValueError) as error:
+            shape_decoder_metadata: dict[str, Any] = {
+                "model_family": "pixal3d",
+                "source_coordinate_system": "gltf-y-up",
+                "pipeline_type": pipeline_type,
+                "manual_fov": manual_fov,
+                "seed": seed,
+                "image_path": str(image_path),
+                "shape_decoder_model": shape_decoder_model.key,
+                "shape_decoder_config_path": shape_decoder_model.config_path,
+                "shape_decoder_checkpoint_path": shape_decoder_model.checkpoint_path,
+                "actual_hr_resolution": hr_selection.actual_hr_resolution,
+                "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
+                "decoder_token_limit": shape_decode.probe.reference_token_limit,
+                "hr_selection_max_num_tokens": max_num_tokens,
+                "blocker_next_target": "texture-decoder",
+            }
+            if shape_hr_slat_artifact is not None:
+                shape_decoder_metadata["shape_slat_hr_artifact"] = str(shape_hr_slat_artifact.path)
+            if texture_slat_artifact is not None:
+                shape_decoder_metadata["texture_slat_artifact"] = str(texture_slat_artifact.path)
+
+            shape_decoder_artifact = None
+            if persist_decoded:
+                shape_artifact_write_started = timer.begin()
+                try:
+                    shape_decoder_artifact = write_decoded_ovoxel_shape_npz(
+                        decoded_dir / "shape_decoder_fields.npz",
+                        shape_decode.coordinates,
+                        shape_decode.fields,
+                        subdivisions=shape_decode.subdivisions,
+                        metadata=shape_decoder_metadata,
+                    )
+                except (OSError, ValueError) as error:
+                    timer.end("shape-artifact-write", shape_artifact_write_started)
+                    metadata["memory_after"] = mlx_memory_snapshot().as_dict()
+                    metadata["timings_sec"] = timer.snapshot()
+                    return self._blocked(
+                        image_path,
+                        completed,
+                        pipeline_type,
+                        manual_fov,
+                        seed,
+                        max_num_tokens,
+                        output_path,
+                        "decoded-artifact-write",
+                        "persist decoded Pixal3D shape artifact",
+                        str(error),
+                        {"decoded_dir": str(decoded_dir)},
+                        metadata=metadata,
+                        artifacts=texture_slat_artifacts,
+                    )
                 timer.end("shape-artifact-write", shape_artifact_write_started)
-                metadata["memory_after"] = mlx_memory_snapshot().as_dict()
-                metadata["timings_sec"] = timer.snapshot()
-                return self._blocked(
-                    image_path,
-                    completed,
-                    pipeline_type,
-                    manual_fov,
-                    seed,
-                    max_num_tokens,
-                    output_path,
-                    "decoded-artifact-write",
-                    "persist decoded Pixal3D shape artifact",
-                    str(error),
-                    {"decoded_dir": str(decoded_dir)},
-                    metadata=metadata,
-                    artifacts=texture_slat_artifacts,
-                )
-            timer.end("shape-artifact-write", shape_artifact_write_started)
-            completed.append("shape-decoder")
-            completed.append("artifact:shape_decoder_fields")
-            shape_decode_artifacts = (*texture_slat_artifacts, shape_decoder_artifact.path)
-            metadata["artifact_paths"] = list(shape_decode_artifacts)
-            metadata["shape_decoder_artifact"] = shape_decoder_artifact
+                completed.append("shape-decoder")
+                completed.append("artifact:shape_decoder_fields")
+                written_artifacts.append(shape_decoder_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["shape_decoder_artifact"] = shape_decoder_artifact
+            else:
+                completed.append("shape-decoder")
+            shape_decode_artifacts = tuple(written_artifacts)
             del shape_hr_features
             _release_pixal3d_mlx_stage_memory(metadata, "after_shape_decoder")
 
@@ -1976,61 +1962,111 @@ class Pixal3DInferencePipeline:
                 "decoder_token_limit": texture_decode.probe.reference_token_limit,
                 "hr_selection_max_num_tokens": max_num_tokens,
             }
-            texture_artifact_write_started = timer.begin()
-            try:
-                texture_decoder_artifact = write_decoded_ovoxel_texture_npz(
-                    decoded_dir / "texture_decoder_pbr.npz",
-                    texture_decode.coordinates,
-                    texture_decode.attributes,
-                    spatial_shape=texture_decode.spatial_shape,
-                    batch_size=texture_decode.batch_size,
-                    decode_resolution=texture_decode.decode_resolution,
-                    voxel_size=texture_decode.voxel_size,
-                    metadata={
-                        "model_family": "pixal3d",
-                        "source_coordinate_system": "gltf-y-up",
-                        "pipeline_type": pipeline_type,
-                        "manual_fov": manual_fov,
-                        "seed": seed,
-                        "texture_decoder_model": texture_decoder_model.key,
-                        "texture_decoder_config_path": texture_decoder_model.config_path,
-                        "texture_decoder_checkpoint_path": texture_decoder_model.checkpoint_path,
-                        "shape_decoder_artifact": str(shape_decoder_artifact.path),
-                        "texture_slat_artifact": str(texture_slat_artifact.path),
-                        "actual_hr_resolution": hr_selection.actual_hr_resolution,
-                        "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
-                        "decoder_token_limit": texture_decode.probe.reference_token_limit,
-                        "hr_selection_max_num_tokens": max_num_tokens,
-                        "guide_subdivision_shapes": texture_decode.guide_subdivision_shapes,
-                        "shape_decoder_coordinate_shape": texture_decode.shape_decoder_coordinate_shape,
-                        "blocker_next_target": "mesh-extraction",
-                    },
-                )
-            except (OSError, ValueError) as error:
+            texture_decoder_metadata: dict[str, Any] = {
+                "model_family": "pixal3d",
+                "source_coordinate_system": "gltf-y-up",
+                "pipeline_type": pipeline_type,
+                "manual_fov": manual_fov,
+                "seed": seed,
+                "image_path": str(image_path),
+                "texture_decoder_model": texture_decoder_model.key,
+                "texture_decoder_config_path": texture_decoder_model.config_path,
+                "texture_decoder_checkpoint_path": texture_decoder_model.checkpoint_path,
+                "actual_hr_resolution": hr_selection.actual_hr_resolution,
+                "actual_hr_grid_resolution": hr_selection.actual_hr_grid_resolution,
+                "decoder_token_limit": texture_decode.probe.reference_token_limit,
+                "hr_selection_max_num_tokens": max_num_tokens,
+                "guide_subdivision_shapes": texture_decode.guide_subdivision_shapes,
+                "shape_decoder_coordinate_shape": texture_decode.shape_decoder_coordinate_shape,
+                "blocker_next_target": "mesh-extraction",
+            }
+            if shape_decoder_artifact is not None:
+                texture_decoder_metadata["shape_decoder_artifact"] = str(shape_decoder_artifact.path)
+            if texture_slat_artifact is not None:
+                texture_decoder_metadata["texture_slat_artifact"] = str(texture_slat_artifact.path)
+
+            texture_decoder_artifact = None
+            export_source: Path | DecodedOVoxelInputs | DecodedOVoxelHandoff
+            if persist_decoded:
+                texture_artifact_write_started = timer.begin()
+                try:
+                    texture_decoder_artifact = write_decoded_ovoxel_texture_npz(
+                        decoded_dir / "texture_decoder_pbr.npz",
+                        texture_decode.coordinates,
+                        texture_decode.attributes,
+                        spatial_shape=texture_decode.spatial_shape,
+                        batch_size=texture_decode.batch_size,
+                        decode_resolution=texture_decode.decode_resolution,
+                        voxel_size=texture_decode.voxel_size,
+                        metadata=texture_decoder_metadata,
+                    )
+                except (OSError, ValueError) as error:
+                    timer.end("texture-artifact-write", texture_artifact_write_started)
+                    metadata["memory_after"] = mlx_memory_snapshot().as_dict()
+                    metadata["timings_sec"] = timer.snapshot()
+                    return self._blocked(
+                        image_path,
+                        completed,
+                        pipeline_type,
+                        manual_fov,
+                        seed,
+                        max_num_tokens,
+                        output_path,
+                        "decoded-artifact-write",
+                        "persist decoded Pixal3D texture artifact",
+                        str(error),
+                        {"decoded_dir": str(decoded_dir)},
+                        metadata=metadata,
+                        artifacts=shape_decode_artifacts,
+                    )
                 timer.end("texture-artifact-write", texture_artifact_write_started)
-                metadata["memory_after"] = mlx_memory_snapshot().as_dict()
-                metadata["timings_sec"] = timer.snapshot()
-                return self._blocked(
-                    image_path,
-                    completed,
-                    pipeline_type,
-                    manual_fov,
-                    seed,
-                    max_num_tokens,
-                    output_path,
-                    "decoded-artifact-write",
-                    "persist decoded Pixal3D texture artifact",
-                    str(error),
-                    {"decoded_dir": str(decoded_dir)},
-                    metadata=metadata,
-                    artifacts=shape_decode_artifacts,
-                )
-            timer.end("texture-artifact-write", texture_artifact_write_started)
-            completed.append("texture-decoder")
-            completed.append("artifact:texture_decoder_pbr")
-            decode_artifacts = (*shape_decode_artifacts, texture_decoder_artifact.path)
-            metadata["artifact_paths"] = list(decode_artifacts)
-            metadata["texture_decoder_artifact"] = texture_decoder_artifact
+                completed.append("texture-decoder")
+                completed.append("artifact:texture_decoder_pbr")
+                written_artifacts.append(texture_decoder_artifact.path)
+                metadata["artifact_paths"] = list(written_artifacts)
+                metadata["texture_decoder_artifact"] = texture_decoder_artifact
+                export_source = decoded_dir
+            else:
+                completed.append("texture-decoder")
+                try:
+                    from .spatialkit.contracts import DecodedOVoxelHandoff
+
+                    export_source = DecodedOVoxelHandoff(
+                        build_in_memory_decoded_ovoxel(
+                            shape_coordinates=shape_decode.coordinates,
+                            shape_fields=shape_decode.fields,
+                            texture_coordinates=texture_decode.coordinates,
+                            texture_attributes=texture_decode.attributes,
+                            texture_spatial_shape=texture_decode.spatial_shape,
+                            texture_batch_size=texture_decode.batch_size,
+                            texture_decode_resolution=texture_decode.decode_resolution,
+                            texture_voxel_size=texture_decode.voxel_size,
+                            shape_subdivisions=shape_decode.subdivisions,
+                            shape_metadata=shape_decoder_metadata,
+                            texture_metadata=texture_decoder_metadata,
+                        )
+                    )
+                except (ImportError, TypeError, ValueError) as error:
+                    del texture_features, shape_decode, texture_decode
+                    _release_pixal3d_mlx_stage_memory(metadata, "after_texture_decoder")
+                    metadata["memory_after"] = mlx_memory_snapshot().as_dict()
+                    metadata["timings_sec"] = timer.snapshot()
+                    return self._blocked(
+                        image_path,
+                        completed,
+                        pipeline_type,
+                        manual_fov,
+                        seed,
+                        max_num_tokens,
+                        output_path,
+                        "mesh-export",
+                        "build in-memory decoded Pixal3D O-Voxel bundle for SpatialKit",
+                        str(error),
+                        {"decoded_storage_mode": "in_memory"},
+                        metadata=metadata,
+                        artifacts=shape_decode_artifacts,
+                    )
+            decode_artifacts = tuple(written_artifacts)
             del texture_features
             _release_pixal3d_mlx_stage_memory(metadata, "after_texture_decoder")
 
@@ -2044,9 +2080,11 @@ class Pixal3DInferencePipeline:
             _release_pixal3d_mlx_stage_memory(metadata, "before_spatialkit_glb_export")
 
             spatialkit_export_started = timer.begin()
+            export_error: Exception | None = None
+            spatialkit_result = None
             try:
                 spatialkit_result = export_ovoxel_glb(
-                    decoded_dir,
+                    export_source,
                     output_path,
                     texture_size=texture_size,
                     target_faces=glb_target_faces,
@@ -2054,7 +2092,17 @@ class Pixal3DInferencePipeline:
                     diagnostics_path=glb_diagnostics_path,
                     exporter=spatialkit_exporter,
                 )
-            except (ImportError, OSError, RuntimeError, ValueError) as error:
+                timer.end("mesh-export", spatialkit_export_started)
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
+                export_error = error
+            finally:
+                clear_handoff = getattr(export_source, "clear", None)
+                if callable(clear_handoff):
+                    clear_handoff()
+                del export_source
+                _release_pixal3d_mlx_stage_memory(metadata, "after_glb_export")
+
+            if export_error is not None or spatialkit_result is None:
                 metadata["memory_after"] = mlx_memory_snapshot().as_dict()
                 metadata["timings_sec"] = timer.snapshot()
                 return self._blocked(
@@ -2067,11 +2115,16 @@ class Pixal3DInferencePipeline:
                     output_path,
                     "mesh-export",
                     "export decoded Pixal3D O-Voxel artifacts through SpatialKit",
-                    str(error),
+                    str(export_error),
                     {
                         **shape_decode_shape,
-                        "shape_decoder_artifact_path": str(shape_decoder_artifact.path),
-                        "texture_decoder_artifact_path": str(texture_decoder_artifact.path),
+                        "decoded_storage_mode": "disk" if persist_decoded else "in_memory",
+                        "shape_decoder_artifact_path": str(shape_decoder_artifact.path)
+                        if shape_decoder_artifact is not None
+                        else None,
+                        "texture_decoder_artifact_path": str(texture_decoder_artifact.path)
+                        if texture_decoder_artifact is not None
+                        else None,
                         "actual_hr_resolution": hr_selection.actual_hr_resolution,
                         "texture_size": texture_size,
                         "glb_target_faces": glb_target_faces,
@@ -2079,8 +2132,6 @@ class Pixal3DInferencePipeline:
                     metadata=metadata,
                     artifacts=decode_artifacts,
                 )
-
-            timer.end("mesh-export", spatialkit_export_started)
             spatialkit_diagnostics = dict(spatialkit_result.diagnostics)
             texture_bake_stats = spatialkit_diagnostics.get("stages", {}).get("texture_bake", {}).get("stats", {})
             metadata["mesh_export"] = {
@@ -2106,10 +2157,10 @@ class Pixal3DInferencePipeline:
                 "out_of_grid_texel_count": int(texture_bake_stats.get("out_of_grid_texel_count", 0)),
             }
             completed.extend(("mesh-export", "artifact:textured_glb"))
-            final_artifacts = (*decode_artifacts, spatialkit_result.glb.path, spatialkit_result.diagnostics_path)
+            written_artifacts.extend((spatialkit_result.glb.path, spatialkit_result.diagnostics_path))
+            final_artifacts = tuple(written_artifacts)
             metadata["artifact_paths"] = list(final_artifacts)
             metadata["textured_glb_artifact"] = spatialkit_result.glb
-            _release_pixal3d_mlx_stage_memory(metadata, "after_glb_export")
             metadata["memory_after"] = mlx_memory_snapshot().as_dict()
             metadata["timings_sec"] = timer.snapshot()
             return Pixal3DGenerationResult(
@@ -2145,7 +2196,7 @@ class Pixal3DInferencePipeline:
                 "checkpoint_path": sparse_decoder_model.checkpoint_path,
             },
             metadata=metadata,
-            artifacts=(projection_artifact.path,),
+            artifacts=tuple(written_artifacts),
         )
 
     def _blocked(

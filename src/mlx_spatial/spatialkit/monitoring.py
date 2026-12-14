@@ -88,7 +88,7 @@ class _ProcessMemoryMonitor:
 
     def stop(self) -> None:
         with self._lock:
-            if self._stopped:
+            if not self._started or self._stopped:
                 return
             self._stopped = True
             thread = self._thread

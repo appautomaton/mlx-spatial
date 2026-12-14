@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from mlx_spatial.safetensors_io import save_safetensors
-from mlx_spatial.spatialkit import export_decoded_ovoxel_glb
+from mlx_spatial.spatialkit import DecodedOVoxelHandoff, DecodedOVoxelInputs, export_decoded_ovoxel_glb
 from mlx_spatial.trellis2_decode import StructuredLatentDecoderConfig
 from mlx_spatial.trellis2_dinov3 import DinoV3ModelConfig
 from mlx_spatial.trellis2_forward import Trellis2ForwardTraceResult
@@ -45,7 +45,7 @@ class Trellis2MiniatureSpatialKitExporter:
 
     requested_options: dict[str, Any] | None = None
 
-    def __call__(self, decoded_dir: str | Path, output_path: str | Path, **options: Any):
+    def __call__(self, decoded_dir: str | Path | DecodedOVoxelInputs | DecodedOVoxelHandoff, output_path: str | Path, **options: Any):
         self.requested_options = dict(options)
         return export_decoded_ovoxel_glb(
             decoded_dir,

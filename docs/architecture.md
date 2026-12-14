@@ -34,10 +34,15 @@ custom Metal kernels; irregular topology rebuilds use deterministic native C++
 multicore code. CUDA implementations are architecture references only and are
 never runtime dependencies on Apple Silicon.
 
-Pixal3D and TRELLIS.2 write the same decoded shape/PBR artifact contract, free
-model-stage memory, and call SpatialKit as their only textured GLB exporter.
-Model inference stays model-specific; export quality experiments operate on
-cached decoded artifacts and do not rerun inference.
+Pixal3D and TRELLIS.2 produce the same decoded shape/PBR contract, free
+model-stage memory, and call SpatialKit as their only textured GLB exporter. On
+Macs with more than 64 GiB of unified memory, they hand a validated in-memory
+`DecodedOVoxelInputs` bundle directly to SpatialKit so normal runs avoid
+intermediate `.npz` SSD writes. On Macs at or below 64 GiB (or when
+`--save-decoded` is passed), they spill `decoded/shape_decoder_fields.npz` and
+`decoded/texture_decoder_pbr.npz` to disk before freeing MLX memory. Export
+quality experiments still operate on saved decoded directories without rerunning
+inference.
 
 ### Adding An O-Voxel Model
 
@@ -45,11 +50,15 @@ Keep model-specific preprocessing, conditioning, sampling, and decoding in the
 model namespace. Reuse the shared export path only when the decoder produces
 the documented FlexiDualGrid shape fields and six-channel PBR voxel contract:
 
-1. Write `shape_decoder_fields.npz` and `texture_decoder_pbr.npz` with
+1. Check `mlx_memory.should_persist_decoded_ovoxel_artifacts(save_decoded)` and
+   either build an in-memory `DecodedOVoxelInputs` bundle with
+   `ovoxel_artifacts.build_in_memory_decoded_ovoxel` or write
+   `shape_decoder_fields.npz` and `texture_decoder_pbr.npz` with
    `ovoxel_artifacts.py`.
-2. Record `model_family` and `source_coordinate_system` in both artifacts.
-3. Release model tensors and the MLX cache before CPU/native export work.
-4. Call `ovoxel_export.export_ovoxel_glb`; do not add another model-local mesh,
+2. Record `model_family` and `source_coordinate_system` in both metadata dicts.
+3. Release model tensors and call `mlx_memory.clear_mlx_cache()` before
+   CPU/native export work.
+4. Call `ovoxel_export.export_ovoxel_glb` instead of adding a model-local mesh,
    UV, texture-bake, or GLB writer.
 
 Models that produce a different representation, such as Gaussian splats or a
@@ -174,9 +183,10 @@ available, builds coordinate-sampled MLX NAF projections from converted local
 NAF weights, runs the 512 and 1024 shape SLat probes, upsamples guarded HR
 coordinates through the shared shape decoder helper, runs the 1024 texture SLat
 probe, runs shared shape/texture decoder execution, reuses shared mesh
-extraction and texture baking, records cascade stage plans, and writes
-trace/NPZ intermediate artifacts plus a Pixal3D-labeled textured GLB after
-decoded tensors are available. The auto-camera path is MoGe-derived through the
+extraction and texture baking, records cascade stage plans, and writes a
+Pixal3D-labeled textured GLB (keeping decoded O-Voxel buffers in memory on Macs
+above 64 GiB, or persisting trace and intermediate NPZ artifacts at or below
+64 GiB or when `--save-decoded` is requested). The auto-camera path is MoGe-derived through the
 available converted runtime and does not claim exact upstream MoGe v2 parity.
 
 Main modules:

@@ -15,8 +15,8 @@ Implemented:
 - converted NAF loading and coordinate-sampled projection
 - sparse-structure, 512/1024 shape SLat, texture SLat, shape decoder, and
   texture decoder stages
-- model-neutral decoded O-Voxel NPZ artifacts and trace output
-- one native `mlx_spatial.spatialkit` path from decoded artifacts to GLB
+- model-neutral decoded O-Voxel boundary (in-memory above 64 GiB unified memory, or NPZ artifacts on disk at or below 64 GiB / `--save-decoded`) and trace output
+- one native `mlx_spatial.spatialkit` path from decoded O-Voxel buffers to GLB
 
 The integrated SpatialKit module contains native and MLX/Metal
 QEM edge-collapse paths, a narrow-band UDF double-cover behavior control,
@@ -100,17 +100,18 @@ When all checkpoint stages complete, the output directory contains:
 
 ```text
 trace.json
-sparse_projection.npz
-sparse_structure.npz
-shape_slat_lr.npz
-shape_slat_hr_coordinates.npz
-shape_slat_hr.npz
-texture_slat.npz
-decoded/
-  shape_decoder_fields.npz
-  texture_decoder_pbr.npz
 model.glb
+diagnostics.json
+artifact-manifest.json
 ```
+
+On Macs with 64 GiB or less of unified memory, or when `--save-decoded` is
+passed, Pixal3D also persists intermediate stage `.npz` files
+(`sparse_projection.npz`, `sparse_structure.npz`, `shape_slat_lr.npz`,
+`shape_slat_hr_coordinates.npz`, `shape_slat_hr.npz`, `texture_slat.npz`) and
+`decoded/shape_decoder_fields.npz` + `decoded/texture_decoder_pbr.npz`. On Macs
+above 64 GiB, all intermediate `.npz` writes are skipped by default and decoded
+O-Voxel arrays pass directly in memory to SpatialKit.
 
 Missing MoGe, DINOv3, NAF, or decoder assets produce a structured blocker in
 `trace.json`. `--manual-fov 0.2` bypasses MoGe only when an explicit camera
@@ -150,12 +151,15 @@ uv run python scripts/pixal3d/generate.py \
   --pipeline-type 1024_cascade
 ```
 
-The pipeline writes `decoded/shape_decoder_fields.npz` and
-`decoded/texture_decoder_pbr.npz`, releases inference tensors and the MLX
-cache, then passes those files to SpatialKit. SpatialKit writes `model.glb` and
-`diagnostics.json`. If its native
-extension cannot load, the pipeline records a structured blocker before model
-inference rather than falling back after expensive work.
+On Macs above 64 GiB of unified memory, the pipeline builds a validated
+in-memory `DecodedOVoxelInputs` bundle, drops inference tensors and clears the
+MLX cache, and passes that bundle straight to SpatialKit with zero intermediate
+`.npz` disk writes. On Macs at or below 64 GiB (or with `--save-decoded`), it
+writes `decoded/shape_decoder_fields.npz` and `decoded/texture_decoder_pbr.npz`
+first, clears MLX memory, and hands the directory to SpatialKit. SpatialKit
+writes `model.glb`, `diagnostics.json`, and `artifact-manifest.json`. If its
+native extension cannot load, the pipeline records a structured blocker before
+model inference rather than falling back after expensive work.
 
 SpatialKit now uses the native `xatlas-equivalent-native` implementation for
 the reference-target UV path. The older Python xatlas backends were removed.

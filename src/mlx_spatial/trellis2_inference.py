@@ -10,12 +10,16 @@ import mlx.core as mx
 import numpy as np
 
 if TYPE_CHECKING:
-    from .spatialkit import NativeGlbArtifact
+    from .spatialkit import DecodedOVoxelHandoff, DecodedOVoxelInputs, NativeGlbArtifact
 
 from .inference_timing import StageTimer
-from .mlx_memory import clear_mlx_cache
+from .mlx_memory import clear_mlx_cache, should_persist_decoded_ovoxel_artifacts
 from .ovoxel import fill_flexible_dual_grid_mesh_holes, flexi_dual_grid_fields_to_mesh
-from .ovoxel_artifacts import write_decoded_ovoxel_shape_npz, write_decoded_ovoxel_texture_npz
+from .ovoxel_artifacts import (
+    build_in_memory_decoded_ovoxel,
+    write_decoded_ovoxel_shape_npz,
+    write_decoded_ovoxel_texture_npz,
+)
 from .ovoxel_export import (
     export_ovoxel_glb,
     load_spatialkit_exporter,
@@ -843,6 +847,7 @@ class Trellis2InferencePipeline:
         glb_target_faces: int = TRELLIS2_GLB_DEFAULT_FACE_TARGET,
         glb_diagnostics_path: str | Path | None = None,
         retain_trace_payloads: bool = False,
+        save_decoded: bool | None = None,
     ) -> Trellis2TexturedGenerationResult:
         timer = StageTimer()
         image = Path(image_path)
@@ -1116,6 +1121,7 @@ class Trellis2InferencePipeline:
         cond_1024 = cond_outputs.get(1024)
         timer.end("image-conditioning", conditioning_started)
         completed.append("image-conditioning")
+        clear_mlx_cache()
 
         if cond_512.payload is None:
             return Trellis2TexturedGenerationResult(
@@ -1201,6 +1207,7 @@ class Trellis2InferencePipeline:
         )
         timer.end("sparse-structure-sampling", sparse_sampling_started)
         completed.append("sparse-structure-sampling")
+        clear_mlx_cache()
 
         sparse_decoding_started = timer.begin()
         try:
@@ -1244,6 +1251,7 @@ class Trellis2InferencePipeline:
                 )
             )
         timer.end("sparse-structure-decoding", sparse_decoding_started)
+        clear_mlx_cache()
 
         shape_slat_started = timer.begin()
         try:
@@ -1283,6 +1291,7 @@ class Trellis2InferencePipeline:
             )
         timer.end("shape-slat-sampling", shape_slat_started)
         completed.append("shape-slat-sampling")
+        clear_mlx_cache()
 
         texture_conditioning = cond_512.payload if route.output_resolution == 512 else (cond_1024.payload if cond_1024 is not None else None)
         if texture_conditioning is None:
@@ -1343,6 +1352,7 @@ class Trellis2InferencePipeline:
         )
         timer.end("texture-slat-sampling", texture_slat_started)
         completed.append("texture-slat-sampling")
+        clear_mlx_cache()
 
         shape_decoder_started = timer.begin()
         try:
@@ -1386,6 +1396,7 @@ class Trellis2InferencePipeline:
         )
         timer.end("shape-decoder", shape_decoder_started)
         completed.append("shape-decoder")
+        clear_mlx_cache()
 
         texture_decoder_started = timer.begin()
         try:
@@ -1450,74 +1461,139 @@ class Trellis2InferencePipeline:
         )
         timer.end("texture-decoder", texture_decoder_started)
         completed.append("texture-decoder")
-        decoded_dir = output.parent / "decoded"
-        decoded_write_started = timer.begin()
-        try:
-            shape_artifact = write_decoded_ovoxel_shape_npz(
-                decoded_dir / "shape_decoder_fields.npz",
-                shape_result.coordinates,
-                shape_result.fields,
-                subdivisions=shape_result.subdivisions,
-                metadata={
-                    "model_family": "trellis2",
-                    "source_coordinate_system": "trellis-z-up",
-                    "pipeline_type": selected_pipeline_type,
-                    "seed": int(seed),
-                    "actual_hr_resolution": int(final_resolution),
-                    "decoder_token_limit": decoder_token_limit,
-                    "shape_decoder_checkpoint_path": config.shape_decoder_checkpoint_path,
-                },
-            )
-            texture_artifact = write_decoded_ovoxel_texture_npz(
-                decoded_dir / "texture_decoder_pbr.npz",
-                texture_result.coordinates,
-                texture_result.attributes,
-                spatial_shape=texture_result.spatial_shape,
-                batch_size=texture_result.batch_size,
-                decode_resolution=texture_result.decode_resolution,
-                voxel_size=texture_result.voxel_size,
-                metadata={
-                    "model_family": "trellis2",
-                    "source_coordinate_system": "trellis-z-up",
-                    "pipeline_type": selected_pipeline_type,
-                    "seed": int(seed),
-                    "actual_hr_resolution": int(final_resolution),
-                    "decoder_token_limit": decoder_token_limit,
-                    "shape_decoder_artifact": str(shape_artifact.path),
-                    "texture_decoder_checkpoint_path": config.texture_decoder_checkpoint_path,
-                },
-            )
-        except (OSError, ValueError) as error:
-            return Trellis2TexturedGenerationResult(
-                trace=Trellis2ForwardTraceResult(
-                    root=self.root,
-                    image_path=image,
-                    completed_stages=tuple(completed),
-                    outputs=tuple(outputs),
-                    blocker=Trellis2ForwardBlocker(
-                        stage="decoded-artifact-write",
-                        operation="persist decoded O-Voxel boundary artifacts",
-                        reference=str(decoded_dir),
-                        reason=str(error),
-                        next_slice="make the decoded artifact directory writable before SpatialKit export",
+        persist_decoded = should_persist_decoded_ovoxel_artifacts(save_decoded)
+        shape_metadata: dict[str, object] = {
+            "model_family": "trellis2",
+            "source_coordinate_system": "trellis-z-up",
+            "pipeline_type": selected_pipeline_type,
+            "seed": int(seed),
+            "actual_hr_resolution": int(final_resolution),
+            "decoder_token_limit": decoder_token_limit,
+            "shape_decoder_checkpoint_path": config.shape_decoder_checkpoint_path,
+            "image_path": str(image),
+        }
+        texture_metadata: dict[str, object] = {
+            "model_family": "trellis2",
+            "source_coordinate_system": "trellis-z-up",
+            "pipeline_type": selected_pipeline_type,
+            "seed": int(seed),
+            "actual_hr_resolution": int(final_resolution),
+            "decoder_token_limit": decoder_token_limit,
+            "texture_decoder_checkpoint_path": config.texture_decoder_checkpoint_path,
+            "image_path": str(image),
+        }
+        export_source: Path | DecodedOVoxelInputs | DecodedOVoxelHandoff
+        if persist_decoded:
+            decoded_dir = output.parent / "decoded"
+            decoded_write_started = timer.begin()
+            try:
+                shape_artifact = write_decoded_ovoxel_shape_npz(
+                    decoded_dir / "shape_decoder_fields.npz",
+                    shape_result.coordinates,
+                    shape_result.fields,
+                    subdivisions=shape_result.subdivisions,
+                    metadata=shape_metadata,
+                )
+                texture_artifact = write_decoded_ovoxel_texture_npz(
+                    decoded_dir / "texture_decoder_pbr.npz",
+                    texture_result.coordinates,
+                    texture_result.attributes,
+                    spatial_shape=texture_result.spatial_shape,
+                    batch_size=texture_result.batch_size,
+                    decode_resolution=texture_result.decode_resolution,
+                    voxel_size=texture_result.voxel_size,
+                    metadata={
+                        **texture_metadata,
+                        "shape_decoder_artifact": str(shape_artifact.path),
+                    },
+                )
+            except (OSError, ValueError) as error:
+                return Trellis2TexturedGenerationResult(
+                    trace=Trellis2ForwardTraceResult(
+                        root=self.root,
+                        image_path=image,
+                        completed_stages=tuple(completed),
+                        outputs=tuple(outputs),
+                        blocker=Trellis2ForwardBlocker(
+                            stage="decoded-artifact-write",
+                            operation="persist decoded O-Voxel boundary artifacts",
+                            reference=str(decoded_dir),
+                            reason=str(error),
+                            next_slice="make the decoded artifact directory writable before SpatialKit export",
+                        ),
+                        timings_sec=timer.snapshot(),
+                    )
+                )
+            timer.end("decoded-artifact-write", decoded_write_started)
+            outputs.append(
+                Trellis2StageOutput(
+                    stage="decoded-artifact-write",
+                    name="decoded_ovoxel_artifacts",
+                    shape=(),
+                    dtype="metadata",
+                    detail=(
+                        f"shape={shape_artifact.path}; texture={texture_artifact.path}; "
+                        f"decode_resolution={final_resolution}"
                     ),
-                    timings_sec=timer.snapshot(),
                 )
             )
-        timer.end("decoded-artifact-write", decoded_write_started)
-        outputs.append(
-            Trellis2StageOutput(
-                stage="decoded-artifact-write",
-                name="decoded_ovoxel_artifacts",
-                shape=(),
-                dtype="metadata",
-                detail=(
-                    f"shape={shape_artifact.path}; texture={texture_artifact.path}; "
-                    f"decode_resolution={final_resolution}"
-                ),
-            )
-        )
-        completed.append("decoded-artifact-write")
+            completed.append("decoded-artifact-write")
+            export_source = decoded_dir
+        else:
+            try:
+                from .spatialkit.contracts import DecodedOVoxelHandoff
+
+                export_source = DecodedOVoxelHandoff(
+                    build_in_memory_decoded_ovoxel(
+                        shape_coordinates=shape_result.coordinates,
+                        shape_fields=shape_result.fields,
+                        texture_coordinates=texture_result.coordinates,
+                        texture_attributes=texture_result.attributes,
+                        texture_spatial_shape=texture_result.spatial_shape,
+                        texture_batch_size=texture_result.batch_size,
+                        texture_decode_resolution=texture_result.decode_resolution,
+                        texture_voxel_size=texture_result.voxel_size,
+                        shape_subdivisions=shape_result.subdivisions,
+                        shape_metadata=shape_metadata,
+                        texture_metadata=texture_metadata,
+                    )
+                )
+            except (ImportError, TypeError, ValueError) as error:
+                if not retain_trace_payloads:
+                    del (
+                        preprocessed,
+                        image_tensor,
+                        cond_output,
+                        cond_outputs,
+                        cond_512,
+                        cond_1024,
+                        texture_conditioning,
+                        sparse_probe,
+                        sparse_decoder_probe,
+                        shape_coordinates,
+                        shape_features,
+                        texture_coordinates,
+                        texture_features,
+                        shape_result,
+                        texture_result,
+                    )
+                clear_mlx_cache()
+                return Trellis2TexturedGenerationResult(
+                    trace=Trellis2ForwardTraceResult(
+                        root=self.root,
+                        image_path=image,
+                        completed_stages=tuple(completed),
+                        outputs=tuple(outputs),
+                        blocker=Trellis2ForwardBlocker(
+                            stage="mesh-export",
+                            operation="build in-memory decoded O-Voxel bundle for SpatialKit",
+                            reference="mlx_spatial.ovoxel_artifacts.build_in_memory_decoded_ovoxel",
+                            reason=str(error),
+                            next_slice="verify decoded O-Voxel tensor contracts or retry with --save-decoded",
+                        ),
+                        timings_sec=timer.snapshot(),
+                    )
+                )
 
         if not retain_trace_payloads:
             del (
@@ -1537,12 +1613,14 @@ class Trellis2InferencePipeline:
                 shape_result,
                 texture_result,
             )
-            clear_mlx_cache()
+        clear_mlx_cache()
 
         spatialkit_export_started = timer.begin()
+        export_error: Exception | None = None
+        spatialkit_result = None
         try:
             spatialkit_result = export_ovoxel_glb(
-                decoded_dir,
+                export_source,
                 output,
                 texture_size=texture_size,
                 target_faces=glb_target_faces,
@@ -1550,7 +1628,22 @@ class Trellis2InferencePipeline:
                 diagnostics_path=glb_diagnostics_path,
                 exporter=spatialkit_exporter,
             )
-        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            timer.end("mesh-export", spatialkit_export_started)
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
+            export_error = error
+        finally:
+            clear_handoff = getattr(export_source, "clear", None)
+            if callable(clear_handoff):
+                clear_handoff()
+            del export_source
+            clear_mlx_cache()
+
+        if export_error is not None or spatialkit_result is None:
+            next_slice = (
+                "inspect SpatialKit diagnostics and decoded artifacts before retrying export"
+                if persist_decoded
+                else "inspect SpatialKit diagnostics or retry with --save-decoded before retrying export"
+            )
             return Trellis2TexturedGenerationResult(
                 trace=Trellis2ForwardTraceResult(
                     root=self.root,
@@ -1561,13 +1654,12 @@ class Trellis2InferencePipeline:
                         stage="mesh-export",
                         operation="export decoded TRELLIS.2 O-Voxel artifacts through SpatialKit",
                         reference="mlx_spatial.ovoxel_export.export_ovoxel_glb",
-                        reason=str(error),
-                        next_slice="inspect SpatialKit diagnostics and decoded artifacts before retrying export",
+                        reason=str(export_error),
+                        next_slice=next_slice,
                     ),
                     timings_sec=timer.snapshot(),
                 )
             )
-        timer.end("mesh-export", spatialkit_export_started)
         artifact = spatialkit_result.glb
         outputs.append(
             Trellis2StageOutput(
@@ -1640,6 +1732,7 @@ def _sample_shape_slat_for_pipeline(
         sparse_coordinates,
         cond_512,
     )
+    clear_mlx_cache()
     shape_decoder_config = read_structured_latent_decoder_config(root, config.shape_decoder_config_path)
     upsample = run_shape_decoder_upsample_coordinates(
         root / config.shape_decoder_checkpoint_path,
@@ -1649,12 +1742,16 @@ def _sample_shape_slat_for_pipeline(
         upsample_times=4,
         decoder_token_limit=decoder_token_limit,
     )
+    upsample_output_shape = upsample.output_coordinate_shape
     hr_coordinates, final_resolution = _quantize_cascade_coordinates(
         upsample.coordinates,
         lr_resolution=512,
         target_resolution=route.output_resolution,
         max_num_tokens=max_num_tokens,
     )
+    lr_token_count = int(lr_coordinates.shape[0])
+    del upsample, lr_coordinates, lr_features
+    clear_mlx_cache()
     _, hr_features, hr_detail = _sample_shape_slat_model(
         root,
         config,
@@ -1664,8 +1761,8 @@ def _sample_shape_slat_for_pipeline(
     )
     detail = (
         f"pipeline_type={route.pipeline_type}; sparse_resolution={sparse_structure_target_resolution(route.pipeline_type)}; "
-        f"lr_model={route.model_keys[0]}; lr_tokens={int(lr_coordinates.shape[0])}; "
-        f"upsample_coordinates={upsample.output_coordinate_shape}; max_num_tokens={max_num_tokens}; "
+        f"lr_model={route.model_keys[0]}; lr_tokens={lr_token_count}; "
+        f"upsample_coordinates={upsample_output_shape}; max_num_tokens={max_num_tokens}; "
         f"hr_model={route.model_keys[1]}; hr_tokens={int(hr_coordinates.shape[0])}; "
         f"decode_resolution={final_resolution}; lr=({lr_detail}); hr=({hr_detail})"
     )

@@ -1,4 +1,15 @@
-from mlx_spatial.mlx_memory import clear_mlx_cache, mlx_memory_snapshot, reset_mlx_peak_memory
+import mlx.core as mx
+import pytest
+
+import mlx_spatial.mlx_memory as mlx_memory
+from mlx_spatial.mlx_memory import (
+    IN_MEMORY_OVOXEL_MIN_MEMORY_BYTES,
+    clear_mlx_cache,
+    mlx_memory_snapshot,
+    mlx_total_memory_bytes,
+    reset_mlx_peak_memory,
+    should_persist_decoded_ovoxel_artifacts,
+)
 
 
 def test_mlx_memory_helpers_are_safe_to_call():
@@ -13,3 +24,86 @@ def test_mlx_memory_helpers_are_safe_to_call():
         "active_bytes": snapshot.active_bytes,
         "peak_bytes": snapshot.peak_bytes,
     }
+
+
+def test_clear_mlx_cache_collects_gc_before_sync_and_clear(monkeypatch):
+    events: list[str] = []
+
+    monkeypatch.setattr(mlx_memory.gc, "collect", lambda: events.append("gc.collect") or 0)
+    monkeypatch.setattr(mx, "synchronize", lambda: events.append("mx.synchronize"))
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("mx.clear_cache"))
+
+    clear_mlx_cache()
+
+    assert events == ["gc.collect", "mx.synchronize", "mx.clear_cache"]
+
+
+def test_mlx_total_memory_bytes_reads_device_info(monkeypatch):
+    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 128 * 1024**3})
+    assert mlx_total_memory_bytes() == 128 * 1024**3
+
+    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 0})
+    assert mlx_total_memory_bytes() is None
+
+    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": True})
+    assert mlx_total_memory_bytes() is None
+
+    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": float("nan")})
+    assert mlx_total_memory_bytes() is None
+
+    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": float("inf")})
+    assert mlx_total_memory_bytes() is None
+
+
+def test_mlx_total_memory_bytes_falls_back_to_gpu_when_default_device_omits_memory(monkeypatch):
+    seen = []
+
+    def fake_device_info(*args):
+        seen.append(args)
+        if not args:
+            return {"architecture": "arm64", "device_name": "Apple M5 Max"}
+        if args == (mx.gpu,):
+            return {"architecture": "applegpu_g17s", "memory_size": 128 * 1024**3}
+        return {}
+
+    monkeypatch.setattr(mx, "device_info", fake_device_info)
+    assert mlx_total_memory_bytes() == 128 * 1024**3
+    assert seen == [(), (mx.gpu,)]
+
+
+def test_mlx_total_memory_bytes_reports_memory_under_cpu_default_device():
+    previous = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        total = mlx_total_memory_bytes()
+    finally:
+        mx.set_default_device(previous)
+
+    if mx.metal.is_available():
+        assert total is not None and total > 0
+
+
+def test_should_persist_decoded_ovoxel_artifacts_auto_threshold(monkeypatch):
+    gib = 1024**3
+    assert IN_MEMORY_OVOXEL_MIN_MEMORY_BYTES == 64 * gib
+
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 128 * gib)
+    assert should_persist_decoded_ovoxel_artifacts() is False
+    assert should_persist_decoded_ovoxel_artifacts(True) is True
+    assert should_persist_decoded_ovoxel_artifacts(False) is False
+
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * gib + 1)
+    assert should_persist_decoded_ovoxel_artifacts() is False
+
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * gib)
+    assert should_persist_decoded_ovoxel_artifacts() is True
+    assert should_persist_decoded_ovoxel_artifacts(False) is False
+
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 32 * gib)
+    assert should_persist_decoded_ovoxel_artifacts() is True
+
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: None)
+    assert should_persist_decoded_ovoxel_artifacts() is True
+
+    with pytest.raises(ValueError, match="min_in_memory_bytes must be non-negative"):
+        should_persist_decoded_ovoxel_artifacts(min_in_memory_bytes=-1)

@@ -287,6 +287,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     generate_textured_parser.add_argument("--texture-size", type=int, default=TRELLIS2_TEXTURE_DEFAULT_SIZE)
     generate_textured_parser.add_argument("--glb-target-faces", type=int, default=TRELLIS2_GLB_DEFAULT_FACE_TARGET)
     generate_textured_parser.add_argument("--glb-diagnostics-path")
+    generate_textured_parser.add_argument(
+        "--save-decoded",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="persist decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+    )
 
     args = parser.parse_args(argv)
     root = getattr(args, "command_root", None) or getattr(args, "root_path", None) or args.root
@@ -408,6 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             glb_target_faces=args.glb_target_faces,
             glb_diagnostics_path=args.glb_diagnostics_path,
             retain_trace_payloads=False,
+            save_decoded=args.save_decoded,
         )
         report = result.trace
         print(f"completed={report.completed_stages}")

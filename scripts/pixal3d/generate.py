@@ -12,12 +12,11 @@ Input:
         vendors/Pixal3D/assets/images/0_img.png
 
 Output:
-    A textured GLB once the lower-level MLX path reaches decoded shape/texture
-    tensors. The script also writes trace.json and completed intermediate NPZ
-    artifacts such as sparse_projection.npz, sparse_structure.npz,
-    shape_slat_lr.npz, shape_slat_hr_coordinates.npz, shape_slat_hr.npz,
-    texture_slat.npz, shape_decoder_fields.npz, and texture_decoder_pbr.npz
-    next to the trace as each boundary becomes available.
+    A textured GLB, SpatialKit diagnostics, artifact manifest, and trace.json.
+    On Macs with more than 64 GiB of unified memory, decoded O-Voxel buffers pass
+    directly in memory to SpatialKit without writing intermediate .npz files.
+    Pass --save-decoded (or run on a Mac at or below 64 GiB) to persist stage
+    NPZ files and decoded/shape_decoder_fields.npz + decoded/texture_decoder_pbr.npz.
 
 Recommended settings:
     Default root weights/pixal3d, pipeline-type 1024_cascade for Apple Silicon,
@@ -150,6 +149,12 @@ def main(argv: list[str] | None = None) -> int:
         help="coordinate chunk size for MLX NAF projected-feature sampling; default: %(default)s",
     )
     parser.add_argument("--trace-output", type=Path, help="trace JSON path; default: next to output")
+    parser.add_argument(
+        "--save-decoded",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="persist intermediate and decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+    )
     args = parser.parse_args(argv)
 
     cli_args = [
@@ -194,6 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         cli_args.extend(["--trace-output", str(args.trace_output)])
     if args.glb_diagnostics_path is not None:
         cli_args.extend(["--glb-diagnostics-path", str(args.glb_diagnostics_path)])
+    if args.save_decoded is True:
+        cli_args.append("--save-decoded")
+    elif args.save_decoded is False:
+        cli_args.append("--no-save-decoded")
     return pixal3d_main(cli_args)
 
 

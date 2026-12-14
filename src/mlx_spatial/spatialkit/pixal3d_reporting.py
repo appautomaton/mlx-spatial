@@ -566,9 +566,9 @@ def _reference_comparison(diagnostics: dict[str, Any], reference: dict[str, Any]
 
 def _build_ovoxel_run_manifest(
     *,
-    decoded_dir: Path,
-    shape_path: Path,
-    texture_path: Path,
+    decoded_dir: Path | None,
+    shape_path: Path | None,
+    texture_path: Path | None,
     glb: NativeGlbArtifact,
     diagnostics_path: Path,
     diagnostics: dict[str, Any],
@@ -582,7 +582,11 @@ def _build_ovoxel_run_manifest(
     lineage_id = (
         str(fixture_manifest.get("lineage_id"))
         if fixture_manifest is not None
-        else f"unmanifested:{decoded_dir.resolve()}"
+        else (
+            f"unmanifested:{decoded_dir.resolve()}"
+            if decoded_dir is not None
+            else f"in_memory:{glb.path.resolve()}"
+        )
     )
     source_image = (
         fixture_manifest.get("source_image", {})
@@ -596,11 +600,16 @@ def _build_ovoxel_run_manifest(
         "A": {
             "role": "A",
             "kind": "decoded_model_output",
+            "storage": "in_memory" if decoded_dir is None else "disk",
             "lineage_id": lineage_id,
-            "decoded_dir": str(decoded_dir),
-            "shape_decoder_fields": str(shape_path),
-            "texture_decoder_pbr": str(texture_path),
-            "trace_path": str(decoded_dir / "trace.json") if (decoded_dir / "trace.json").exists() else None,
+            "decoded_dir": str(decoded_dir) if decoded_dir is not None else None,
+            "shape_decoder_fields": str(shape_path) if shape_path is not None else None,
+            "texture_decoder_pbr": str(texture_path) if texture_path is not None else None,
+            "trace_path": (
+                str(decoded_dir / "trace.json")
+                if decoded_dir is not None and (decoded_dir / "trace.json").exists()
+                else None
+            ),
         },
         "B": {
             "role": "B",
@@ -656,10 +665,12 @@ def decoded_metadata_value(diagnostics: dict[str, Any], key: str) -> Any:
     return None
 
 
-def _unmanifested_source_image_path(decoded_dir: Path, diagnostics: dict[str, Any]) -> Any:
+def _unmanifested_source_image_path(decoded_dir: Path | None, diagnostics: dict[str, Any]) -> Any:
     metadata_path = decoded_metadata_value(diagnostics, "image_path")
     if metadata_path is not None:
         return metadata_path
+    if decoded_dir is None:
+        return None
     trace_path = decoded_dir / "trace.json"
     if not trace_path.is_file():
         return None

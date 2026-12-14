@@ -60,6 +60,7 @@ def test_miniature_int8_pipeline_emits_golden_trace_and_glb(tmp_path, monkeypatc
         texture_size=32,
         glb_target_faces=256,
         retain_trace_payloads=True,
+        save_decoded=True,
     )
 
     assert result.ready, result.trace.blocker
@@ -88,3 +89,39 @@ def test_miniature_int8_pipeline_emits_golden_trace_and_glb(tmp_path, monkeypatc
     }
     expected = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
     assert_golden_close(summary, expected)
+
+
+@pytest.mark.integration
+@pytest.mark.metal
+def test_miniature_int8_pipeline_in_memory_matches_golden_glb_without_npz(tmp_path, monkeypatch):
+    fixture = build_trellis2_miniature_golden_fixture(tmp_path)
+    exporter = Trellis2MiniatureSpatialKitExporter()
+    monkeypatch.setattr(
+        trellis2_inference,
+        "load_spatialkit_exporter",
+        lambda: (exporter, None),
+    )
+
+    result = Trellis2InferencePipeline(fixture.quantized_root).generate_textured_glb(
+        fixture.image_path,
+        output_path=fixture.output_path,
+        dino_root=fixture.dino_root,
+        pipeline_type="512",
+        seed=7,
+        max_num_tokens=4_096,
+        decoder_token_limit=10_000,
+        texture_size=32,
+        glb_target_faces=256,
+        retain_trace_payloads=False,
+        save_decoded=False,
+    )
+
+    assert result.ready, result.trace.blocker
+    assert "decoded-artifact-write" not in result.trace.completed_stages
+    assert not (fixture.output_path.parent / "decoded").exists()
+    assert list(fixture.output_path.parent.rglob("*.npz")) == []
+    expected = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+    assert_golden_close(summarize_glb(fixture.output_path), expected["glb"])
+    diagnostics = json.loads(fixture.output_path.with_name("diagnostics.json").read_text(encoding="utf-8"))
+    assert diagnostics["source_mode"] == "in_memory"
+    assert diagnostics["source_dir"] is None

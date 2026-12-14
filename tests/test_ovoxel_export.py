@@ -67,3 +67,28 @@ def test_export_ovoxel_glb_rejects_nonpositive_policy_values(tmp_path: Path, nam
             exporter=lambda *_args, **_kwargs: object(),
             **values,
         )
+
+
+def test_export_ovoxel_glb_forwards_in_memory_bundle(tmp_path: Path) -> None:
+    captured = {}
+    bundle = object()
+    result = object()
+
+    def exporter(decoded_source, output, **kwargs):
+        captured["decoded_source"] = decoded_source
+        captured["output"] = output
+        captured["kwargs"] = kwargs
+        return result
+
+    actual = export_ovoxel_glb(
+        bundle,  # type: ignore[arg-type]
+        tmp_path / "model.glb",
+        texture_size=512,
+        target_faces=100_000,
+        grid_size=512,
+        exporter=exporter,
+    )
+
+    assert actual is result
+    assert captured["decoded_source"] is bundle
+    assert captured["output"] == tmp_path / "model.glb"

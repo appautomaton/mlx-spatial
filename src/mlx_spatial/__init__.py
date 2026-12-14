@@ -268,6 +268,7 @@ from .model_assets import DINOv3_VITL16_ASSETS, NAF_ASSETS, PIXAL3D_ASSETS, RMBG
 from .ovoxel_artifacts import (
     DecodedOVoxelShapeArtifact,
     DecodedOVoxelTextureArtifact,
+    build_in_memory_decoded_ovoxel,
     write_decoded_ovoxel_shape_npz,
     write_decoded_ovoxel_texture_npz,
 )
@@ -1053,6 +1054,7 @@ __all__ = [
     "weighted_sparse_conv",
     "weighted_sparse_conv_chunked",
     "write_flexible_dual_grid_obj",
+    "build_in_memory_decoded_ovoxel",
     "write_decoded_ovoxel_shape_npz",
     "write_decoded_ovoxel_texture_npz",
     "export_ovoxel_glb",

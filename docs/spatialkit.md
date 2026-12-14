@@ -58,7 +58,10 @@ print(result.diagnostics_path)
 code should use the model-neutral name because Pixal3D and TRELLIS.2 share this
 decoded boundary.
 
-The decoded directory must contain:
+`export_decoded_ovoxel_glb` accepts either a decoded directory on disk or an
+in-memory `DecodedOVoxelInputs` bundle built with
+`build_decoded_ovoxel_inputs` or `ovoxel_artifacts.build_in_memory_decoded_ovoxel`.
+When reading from disk, the decoded directory must contain:
 
 ```text
 shape_decoder_fields.npz

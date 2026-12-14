@@ -356,6 +356,77 @@ def test_generate_shape_cli_forwards_generation_flags(tmp_path, monkeypatch, cap
     assert calls["rmbg_root"] == str(tmp_path / "rmbg")
 
 
+def test_generate_textured_cli_forwards_save_decoded_flags(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    class FakePipeline:
+        def __init__(self, root, *, rmbg_root=None):
+            self.root = root
+            self.rmbg_root = rmbg_root
+
+        def generate_textured_glb(self, image, **kwargs):
+            seen.append(kwargs["save_decoded"])
+            return SimpleNamespace(
+                trace=SimpleNamespace(completed_stages=("mesh-export",), outputs=(), blocker=None, timings_sec={}),
+                artifact=SimpleNamespace(path=tmp_path / "outputs/trellis2/demo.glb", bytes_written=10),
+            )
+
+    monkeypatch.setattr(trellis2_inference, "Trellis2InferencePipeline", FakePipeline)
+
+    base = [
+        "generate-textured",
+        str(tmp_path / "trellis"),
+        str(tmp_path / "image.png"),
+        "--output",
+        "outputs/trellis2/demo.glb",
+    ]
+    assert main(base) == 0
+    assert main([*base, "--save-decoded"]) == 0
+    assert main([*base, "--no-save-decoded"]) == 0
+    capsys.readouterr()
+    assert seen == [None, True, False]
+
+
+def test_generate_textured_script_forwards_save_decoded_flags(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "trellis2" / "generate_textured.py"
+    spec = importlib.util.spec_from_file_location("trellis2_generate_textured_script", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    seen = []
+
+    class FakePipeline:
+        def __init__(self, root, *, rmbg_root=None):
+            self.root = root
+            self.rmbg_root = rmbg_root
+
+        def generate_textured_glb(self, image, **kwargs):
+            from mlx_spatial.trellis2_forward import Trellis2ForwardTraceResult
+
+            seen.append(kwargs["save_decoded"])
+            return SimpleNamespace(
+                trace=Trellis2ForwardTraceResult(
+                    root=Path(self.root),
+                    image_path=Path(image),
+                    completed_stages=("mesh-export",),
+                ),
+                artifact=SimpleNamespace(path=tmp_path / "out" / "model.glb", bytes_written=10),
+            )
+
+    monkeypatch.setattr(trellis2_inference, "Trellis2InferencePipeline", FakePipeline)
+
+    base = [str(tmp_path / "image.png"), "--output-dir", str(tmp_path / "out")]
+    assert module.main(base) == 0
+    assert module.main([*base, "--save-decoded"]) == 0
+    assert module.main([*base, "--no-save-decoded"]) == 0
+    capsys.readouterr()
+    assert seen == [None, True, False]
+
+
 def test_trellis2_helpers_are_public_exports():
     assert mlx_spatial.TRELLIS2_PROBE_GROUPS is TRELLIS2_PROBE_GROUPS
     assert mlx_spatial.TRELLIS2_REPO_ID == TRELLIS2_REPO_ID

@@ -7,8 +7,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
+import mlx_spatial.mlx_memory as mlx_memory
 import mlx_spatial.pixal3d_inference as pixal3d_inference
 from mlx_spatial.pixal3d_camera import pixal3d_stage_plan
+from mlx_spatial.spatialkit import DecodedOVoxelHandoff, DecodedOVoxelInputs
 from mlx_spatial.pixal3d_inference import (
     PIXAL3D_DEFAULT_SHAPE_DECODER_TOKEN_LIMIT,
     PIXAL3D_DEFAULT_SHAPE_UPSAMPLE_TOKEN_LIMIT,
@@ -97,6 +99,7 @@ def test_pixal3d_pipeline_manual_fov_does_not_invoke_moge(tmp_path, monkeypatch)
         image,
         manual_fov=0.2,
         projection_hidden_states=hidden_states,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -135,6 +138,7 @@ def test_pixal3d_pipeline_uses_moge_auto_camera_when_manual_fov_omitted(tmp_path
         projection_hidden_states=hidden_states,
         moge_root=tmp_path / "moge",
         moge_memory_profile="safe",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -276,6 +280,7 @@ def test_pixal3d_pipeline_reaches_sparse_projection_boundary_with_fake_dinov3_ro
         output_dir=tmp_path / "out",
         manual_fov=0.2,
         dino_root=dino_root,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -311,6 +316,7 @@ def test_pixal3d_pipeline_reaches_sparse_projection_boundary_with_hidden_states(
         image,
         manual_fov=0.2,
         projection_hidden_states=hidden_states,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -337,6 +343,7 @@ def test_pixal3d_pipeline_runs_sparse_flow_with_valid_fake_checkpoint(tmp_path):
         manual_fov=0.2,
         projection_hidden_states=hidden_states,
         naf_root=tmp_path / "missing-naf",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -371,6 +378,7 @@ def test_pixal3d_pipeline_writes_sparse_structure_artifact_with_valid_fake_decod
         manual_fov=0.2,
         projection_hidden_states=hidden_states,
         naf_root=tmp_path / "missing-naf",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -418,6 +426,7 @@ def test_pixal3d_pipeline_writes_shape_slat_lr_artifact_with_fake_naf_and_shape_
         projection_hidden_states_1024=_pixal3d_hidden_states(patch_grid=64, channels=3),
         shape_lr_naf_feature_map=naf,
         naf_root=tmp_path / "missing-naf",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -494,6 +503,7 @@ def test_pixal3d_pipeline_uses_mlx_naf_when_shape_lr_map_is_not_supplied(tmp_pat
         projection_hidden_states=hidden_states,
         naf_root=naf_root,
         naf_coordinate_chunk_size=1024,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -528,6 +538,7 @@ def test_pixal3d_pipeline_writes_hr_coordinates_with_fake_shape_decoder(tmp_path
         projection_hidden_states_1024=_pixal3d_hidden_states(patch_grid=64, channels=3),
         shape_lr_naf_feature_map=naf,
         naf_root=tmp_path / "missing-naf",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -584,6 +595,7 @@ def test_pixal3d_pipeline_blocks_shape_hr_when_1024_conditioning_is_missing(tmp_
         projection_hidden_states=hidden_states,
         shape_lr_naf_feature_map=naf,
         dino_root=tmp_path / "missing-dinov3",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -615,6 +627,7 @@ def test_pixal3d_pipeline_writes_shape_slat_hr_artifact_with_fake_hr_naf_and_sha
         shape_lr_naf_feature_map=naf,
         shape_hr_naf_feature_map=naf,
         naf_root=tmp_path / "missing-naf",
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -684,6 +697,7 @@ def test_pixal3d_pipeline_writes_texture_slat_and_shape_decoder_then_blocks_with
         shape_lr_naf_feature_map=naf,
         shape_hr_naf_feature_map=naf,
         texture_naf_feature_map=naf,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -769,6 +783,7 @@ def test_pixal3d_pipeline_writes_texture_decoder_pbr_artifact_with_fake_decode_a
         shape_lr_naf_feature_map=naf,
         shape_hr_naf_feature_map=naf,
         texture_naf_feature_map=naf,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -852,6 +867,7 @@ def test_pixal3d_pipeline_writes_textured_glb_with_fake_export_route(tmp_path, m
         texture_naf_feature_map=naf,
         texture_size=16,
         glb_target_faces=123,
+        save_decoded=True,
     )
 
     assert result.ready
@@ -962,6 +978,7 @@ def test_pixal3d_pipeline_uses_required_spatialkit_export_backend(tmp_path, monk
         texture_size=16,
         glb_target_faces=123,
         glb_diagnostics_path=tmp_path / "out" / "spatialkit-diagnostics.json",
+        save_decoded=True,
     )
 
     assert result.ready
@@ -1040,6 +1057,7 @@ def test_pixal3d_pipeline_spatialkit_failure_preserves_decoded_artifacts(tmp_pat
         shape_lr_naf_feature_map=naf,
         shape_hr_naf_feature_map=naf,
         texture_naf_feature_map=naf,
+        save_decoded=True,
     )
 
     assert not result.ready
@@ -1061,6 +1079,169 @@ def test_pixal3d_stage_plan_uses_upstream_hr_token_guard():
     assert plan.hr_token_count is not None
 
 
+@pytest.mark.integration
+def test_pixal3d_pipeline_auto_uses_in_memory_above_64gb_with_zero_npz(tmp_path, monkeypatch):
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 128 * 1024**3)
+    root = write_fake_pixal3d_decode_root(
+        tmp_path / "weights",
+        proj_in_channels=3,
+        sparse_steps=1,
+        shape_steps=1,
+        texture_steps=1,
+    )
+    image = tmp_path / "image.png"
+    _write_pixal3d_test_rgba(image)
+    patch_grid = 32
+    token_count = 1 + PIXAL3D_DEFAULT_NUM_REGISTER_TOKENS + patch_grid * patch_grid
+    hidden_states = mx.zeros((1, token_count, 3), dtype=mx.float32)
+    naf = mx.zeros((1, patch_grid, patch_grid, 3), dtype=mx.float32)
+    calls = _patch_pixal3d_export_fixtures(monkeypatch)
+
+    output_dir = tmp_path / "out"
+    result = Pixal3DInferencePipeline(root).generate(
+        image,
+        output=output_dir / "pixal3d.glb",
+        manual_fov=0.2,
+        projection_hidden_states=hidden_states,
+        projection_hidden_states_1024=_pixal3d_hidden_states(patch_grid=64, channels=3),
+        shape_lr_naf_feature_map=naf,
+        shape_hr_naf_feature_map=naf,
+        texture_naf_feature_map=naf,
+        texture_size=16,
+        glb_target_faces=123,
+    )
+
+    assert result.ready
+    assert result.trace.blocker is None
+    assert isinstance(calls["decoded_source"], DecodedOVoxelHandoff)
+    assert calls["decoded_source"].inputs is None
+    assert "decoded_dir" not in calls
+    assert list(output_dir.rglob("*.npz")) == []
+    assert not (output_dir / "decoded").exists()
+    assert result.artifacts == (output_dir / "pixal3d.glb", output_dir / "diagnostics.json")
+    assert result.trace.metadata["export_options"]["decoded_storage_mode"] == "in_memory"
+    assert result.trace.metadata["export_options"]["persist_decoded_artifacts"] is False
+    assert "artifact:sparse_projection" not in result.trace.completed_stages
+    assert "artifact:shape_decoder_fields" not in result.trace.completed_stages
+    assert "artifact:texture_decoder_pbr" not in result.trace.completed_stages
+    assert result.trace.completed_stages[-4:] == (
+        "shape-decoder",
+        "texture-decoder",
+        "mesh-export",
+        "artifact:textured_glb",
+    )
+    assert tuple(result.trace.metadata["memory_checkpoints"]) == (
+        "after_sparse_structure",
+        "after_shape_slat_lr",
+        "after_shape_hr_coordinates",
+        "after_shape_slat_hr",
+        "after_texture_slat",
+        "after_shape_decoder",
+        "after_texture_decoder",
+        "before_spatialkit_glb_export",
+        "after_glb_export",
+    )
+
+
+@pytest.mark.integration
+def test_pixal3d_pipeline_auto_persists_decoded_at_or_below_64gb(tmp_path, monkeypatch):
+    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * 1024**3)
+    root = write_fake_pixal3d_decode_root(
+        tmp_path / "weights",
+        proj_in_channels=3,
+        sparse_steps=1,
+        shape_steps=1,
+        texture_steps=1,
+    )
+    image = tmp_path / "image.png"
+    _write_pixal3d_test_rgba(image)
+    patch_grid = 32
+    token_count = 1 + PIXAL3D_DEFAULT_NUM_REGISTER_TOKENS + patch_grid * patch_grid
+    hidden_states = mx.zeros((1, token_count, 3), dtype=mx.float32)
+    naf = mx.zeros((1, patch_grid, patch_grid, 3), dtype=mx.float32)
+    calls = _patch_pixal3d_export_fixtures(monkeypatch)
+
+    output_dir = tmp_path / "out"
+    result = Pixal3DInferencePipeline(root).generate(
+        image,
+        output=output_dir / "pixal3d.glb",
+        manual_fov=0.2,
+        projection_hidden_states=hidden_states,
+        projection_hidden_states_1024=_pixal3d_hidden_states(patch_grid=64, channels=3),
+        shape_lr_naf_feature_map=naf,
+        shape_hr_naf_feature_map=naf,
+        texture_naf_feature_map=naf,
+        texture_size=16,
+        glb_target_faces=123,
+    )
+
+    assert result.ready
+    assert calls["decoded_dir"] == output_dir / "decoded"
+    assert (output_dir / "decoded" / "shape_decoder_fields.npz").is_file()
+    assert (output_dir / "decoded" / "texture_decoder_pbr.npz").is_file()
+    assert result.trace.metadata["export_options"]["decoded_storage_mode"] == "disk"
+    assert result.trace.metadata["export_options"]["persist_decoded_artifacts"] is True
+
+
+@pytest.mark.integration
+def test_pixal3d_pipeline_in_memory_export_and_bundle_errors_return_structured_blockers(tmp_path, monkeypatch):
+    root = write_fake_pixal3d_decode_root(
+        tmp_path / "weights",
+        proj_in_channels=3,
+        sparse_steps=1,
+        shape_steps=1,
+        texture_steps=1,
+    )
+    image = tmp_path / "image.png"
+    _write_pixal3d_test_rgba(image)
+    patch_grid = 32
+    token_count = 1 + PIXAL3D_DEFAULT_NUM_REGISTER_TOKENS + patch_grid * patch_grid
+    hidden_states = mx.zeros((1, token_count, 3), dtype=mx.float32)
+    naf = mx.zeros((1, patch_grid, patch_grid, 3), dtype=mx.float32)
+
+    _patch_pixal3d_export_fixtures(monkeypatch, export_failure=TypeError("in-memory export type failure"))
+    export_fail = Pixal3DInferencePipeline(root).generate(
+        image,
+        output=tmp_path / "out_export_fail" / "pixal3d.glb",
+        manual_fov=0.2,
+        projection_hidden_states=hidden_states,
+        projection_hidden_states_1024=_pixal3d_hidden_states(patch_grid=64, channels=3),
+        shape_lr_naf_feature_map=naf,
+        shape_hr_naf_feature_map=naf,
+        texture_naf_feature_map=naf,
+        save_decoded=False,
+    )
+    assert not export_fail.ready
+    assert export_fail.trace.blocker is not None
+    assert export_fail.trace.blocker.stage == "mesh-export"
+    assert export_fail.trace.blocker.metadata["decoded_storage_mode"] == "in_memory"
+    assert export_fail.trace.blocker.metadata["shape_decoder_artifact_path"] is None
+    assert export_fail.artifacts == ()
+    assert list((tmp_path / "out_export_fail").rglob("*.npz")) == []
+
+    monkeypatch.setattr(
+        pixal3d_inference,
+        "build_in_memory_decoded_ovoxel",
+        lambda **_kwargs: (_ for _ in ()).throw(TypeError("bundle type error")),
+    )
+    bundle_fail = Pixal3DInferencePipeline(root).generate(
+        image,
+        output=tmp_path / "out_bundle_fail" / "pixal3d.glb",
+        manual_fov=0.2,
+        projection_hidden_states=hidden_states,
+        projection_hidden_states_1024=_pixal3d_hidden_states(patch_grid=64, channels=3),
+        shape_lr_naf_feature_map=naf,
+        shape_hr_naf_feature_map=naf,
+        texture_naf_feature_map=naf,
+        save_decoded=False,
+    )
+    assert not bundle_fail.ready
+    assert bundle_fail.trace.blocker is not None
+    assert bundle_fail.trace.blocker.stage == "mesh-export"
+    assert "bundle type error" in bundle_fail.trace.blocker.reason
+    assert "after_texture_decoder" in bundle_fail.trace.metadata["memory_checkpoints"]
+
+
 def _patch_pixal3d_export_fixtures(monkeypatch, *, export_failure: Exception | None = None):
     calls = {}
     def fake_spatialkit_exporter(decoded_dir, output_path, **kwargs):
@@ -1075,7 +1256,9 @@ def _patch_pixal3d_export_fixtures(monkeypatch, *, export_failure: Exception | N
             else path.with_name("diagnostics.json")
         )
         diagnostics_path.write_text("{}", encoding="utf-8")
-        calls["decoded_dir"] = Path(decoded_dir)
+        calls["decoded_source"] = decoded_dir
+        if not isinstance(decoded_dir, (DecodedOVoxelInputs, DecodedOVoxelHandoff)):
+            calls["decoded_dir"] = Path(decoded_dir)
         calls["output_path"] = path
         calls.update(kwargs)
         return SimpleNamespace(

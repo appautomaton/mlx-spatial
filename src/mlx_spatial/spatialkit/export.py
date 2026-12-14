@@ -16,13 +16,16 @@ from ..coordinate_systems import (
     SUPPORTED_SOURCE_COORDINATE_SYSTEMS,
     vertices_to_gltf_y_up,
 )
+from ..mlx_memory import clear_mlx_cache
 from ..ovoxel_export import (
     OVOXEL_DEFAULT_TARGET_FACES,
     OVOXEL_PREVIEW_TARGET_FACES,
 )
 from ._native import backend_info
 from .contracts import (
+    DecodedOVoxelHandoff,
     DecodedOVoxelInputs,
+    build_decoded_ovoxel_inputs,
     load_decoded_ovoxel_npz,
     resolve_model_identity,
     resolve_source_coordinate_system,
@@ -101,7 +104,7 @@ class OVoxelGlbExportResult:
     raw_texture_inputs: dict[str, np.ndarray] | None = None
 
 def export_decoded_ovoxel_glb(
-    decoded_dir: str | Path,
+    decoded_dir: str | Path | DecodedOVoxelInputs | DecodedOVoxelHandoff,
     output: str | Path,
     *,
     texture_size: int = 1024,
@@ -131,13 +134,91 @@ def export_decoded_ovoxel_glb(
     expose_raw_postprocess_inputs: bool = False,
     source_coordinate_system: str = "auto",
 ) -> OVoxelGlbExportResult:
-    """Convert decoded O-Voxel NPZ artifacts into a textured GLB through native hot paths."""
+    """Convert decoded O-Voxel NPZ artifacts or an in-memory bundle into a textured GLB."""
 
+    memory_monitor = _ProcessMemoryMonitor()
+    try:
+        return _export_decoded_ovoxel_glb_monitored(
+            memory_monitor,
+            decoded_dir,
+            output,
+            texture_size=texture_size,
+            target_faces=target_faces,
+            quality_preset=quality_preset,
+            grid_size=grid_size,
+            min_component_faces=min_component_faces,
+            uv_backend=uv_backend,
+            chart_angle_degrees=chart_angle_degrees,
+            tile_padding=tile_padding,
+            small_boundary_loop_fill_max_edges=small_boundary_loop_fill_max_edges,
+            small_boundary_loop_fill_max_perimeter=small_boundary_loop_fill_max_perimeter,
+            max_texture_pixels=max_texture_pixels,
+            source_projection=source_projection,
+            source_projection_fallback_mode=source_projection_fallback_mode,
+            source_projection_fallback_neighbors=source_projection_fallback_neighbors,
+            source_projection_fallback_max_distance_voxels=source_projection_fallback_max_distance_voxels,
+            render_padding=render_padding,
+            remesh=remesh,
+            remesh_band=remesh_band,
+            remesh_resolution=remesh_resolution,
+            remesh_project_back=remesh_project_back,
+            remesh_repair_nonmanifold=remesh_repair_nonmanifold,
+            simplify_backend=simplify_backend,
+            diagnostics_path=diagnostics_path,
+            texture_postprocess=texture_postprocess,
+            expose_raw_postprocess_inputs=expose_raw_postprocess_inputs,
+            source_coordinate_system=source_coordinate_system,
+        )
+    finally:
+        memory_monitor.stop()
+
+
+def _export_decoded_ovoxel_glb_monitored(
+    memory_monitor: _ProcessMemoryMonitor,
+    decoded_dir: str | Path | DecodedOVoxelInputs | DecodedOVoxelHandoff,
+    output: str | Path,
+    *,
+    texture_size: int,
+    target_faces: int | None,
+    quality_preset: str,
+    grid_size: int | None,
+    min_component_faces: int,
+    uv_backend: str,
+    chart_angle_degrees: float,
+    tile_padding: float | None,
+    small_boundary_loop_fill_max_edges: int,
+    small_boundary_loop_fill_max_perimeter: float,
+    max_texture_pixels: int | None,
+    source_projection: bool,
+    source_projection_fallback_mode: str,
+    source_projection_fallback_neighbors: int,
+    source_projection_fallback_max_distance_voxels: float,
+    render_padding: bool,
+    remesh: bool,
+    remesh_band: float,
+    remesh_resolution: int | None,
+    remesh_project_back: float,
+    remesh_repair_nonmanifold: bool,
+    simplify_backend: str | None,
+    diagnostics_path: str | Path | None,
+    texture_postprocess: str,
+    expose_raw_postprocess_inputs: bool,
+    source_coordinate_system: str,
+) -> OVoxelGlbExportResult:
     from .texture import bake_pbr_texture
 
-    source_dir = Path(decoded_dir)
-    if not source_dir.is_dir():
-        raise ValueError(f"decoded O-Voxel directory does not exist: {source_dir}")
+    in_memory_decoded: DecodedOVoxelInputs | None = None
+    source_dir: Path | None = None
+    if isinstance(decoded_dir, DecodedOVoxelHandoff):
+        in_memory_decoded = decoded_dir.take()
+        decoded_dir = None  # type: ignore[assignment]
+    elif isinstance(decoded_dir, DecodedOVoxelInputs):
+        in_memory_decoded = decoded_dir
+        decoded_dir = None  # type: ignore[assignment]
+    else:
+        source_dir = Path(decoded_dir)
+        if not source_dir.is_dir():
+            raise ValueError(f"decoded O-Voxel directory does not exist: {source_dir}")
     if texture_size <= 0:
         raise ValueError("texture_size must be positive")
     if grid_size is not None and grid_size <= 0:
@@ -190,12 +271,15 @@ def export_decoded_ovoxel_glb(
     resolved_chart_angle_degrees = _resolve_chart_angle_degrees(chart_angle_degrees)
     resolved_tile_padding, tile_padding_source = _resolve_tile_padding(tile_padding, resolved_uv_backend)
     glb_path, resolved_diagnostics_path = _resolve_ovoxel_export_paths(output, diagnostics_path)
-    shape_path = source_dir / "shape_decoder_fields.npz"
-    texture_path = source_dir / "texture_decoder_pbr.npz"
-    if not shape_path.exists():
-        raise ValueError(f"missing decoded shape artifact: {shape_path}")
-    if not texture_path.exists():
-        raise ValueError(f"missing decoded texture artifact: {texture_path}")
+    shape_path: Path | None = None
+    texture_path: Path | None = None
+    if source_dir is not None:
+        shape_path = source_dir / "shape_decoder_fields.npz"
+        texture_path = source_dir / "texture_decoder_pbr.npz"
+        if not shape_path.exists():
+            raise ValueError(f"missing decoded shape artifact: {shape_path}")
+        if not texture_path.exists():
+            raise ValueError(f"missing decoded texture artifact: {texture_path}")
 
     resolved_quality_preset = _normalize_ovoxel_quality_preset(quality_preset)
     if target_faces is not None and int(target_faces) <= 0:
@@ -205,7 +289,8 @@ def export_decoded_ovoxel_glb(
         requested_simplifier_backend = resolved_simplify_backend
     diagnostics: dict[str, Any] = {
         "stage": "ovoxel_glb_export",
-        "source_dir": str(source_dir),
+        "source_mode": "in_memory" if in_memory_decoded is not None else "decoded_dir",
+        "source_dir": str(source_dir) if source_dir is not None else None,
         "output_path": str(glb_path),
         "diagnostics_path": str(resolved_diagnostics_path),
         "settings": {
@@ -241,23 +326,35 @@ def export_decoded_ovoxel_glb(
         "memory_samples": {},
     }
 
-    memory_monitor = _ProcessMemoryMonitor()
+    in_memory_mode = in_memory_decoded is not None
 
     def sample(label: str) -> None:
         diagnostics["memory_samples"][label] = memory_monitor.sample(label)
 
     memory_monitor.start()
     sample("start")
-    decoded = _timed_stage(
-        diagnostics,
-        "load_npz",
-        lambda: load_decoded_ovoxel_npz(shape_path, texture_path),
-        memory_monitor=memory_monitor,
-    )
+    if in_memory_decoded is not None:
+        candidate_decoded = in_memory_decoded
+        in_memory_decoded = None
+        decoded = _timed_stage(
+            diagnostics,
+            "validate_inputs",
+            lambda: _ensure_validated_decoded_ovoxel(candidate_decoded),
+            memory_monitor=memory_monitor,
+        )
+        del candidate_decoded
+    else:
+        assert shape_path is not None and texture_path is not None
+        decoded = _timed_stage(
+            diagnostics,
+            "load_npz",
+            lambda: load_decoded_ovoxel_npz(shape_path, texture_path),
+            memory_monitor=memory_monitor,
+        )
     model_identity = resolve_model_identity(decoded.shape_metadata, decoded.texture_metadata)
     fixture_manifest = None
     model_identity_source = "decoded-artifact-metadata"
-    if model_identity["family"] in {"pixal3d", "ovoxel"}:
+    if source_dir is not None and model_identity["family"] in {"pixal3d", "ovoxel"}:
         fixture_manifest = _load_pixal3d_fixture_manifest(source_dir)
         if model_identity["family"] == "ovoxel" and fixture_manifest is not None:
             model_identity = {
@@ -293,12 +390,13 @@ def export_decoded_ovoxel_glb(
         diagnostics["fixture_manifest"] = _fixture_manifest_summary(fixture_manifest)
     diagnostics["contracts"] = decoded.contracts
     diagnostics["source"] = {
+        "mode": "in_memory" if source_dir is None else "decoded_dir",
         "shape_decoder": {
-            "path": str(shape_path),
+            "path": str(shape_path) if shape_path is not None else None,
             "metadata": decoded.shape_metadata,
         },
         "texture_decoder": {
-            "path": str(texture_path),
+            "path": str(texture_path) if texture_path is not None else None,
             "metadata": decoded.texture_metadata,
             "spatial_shape": decoded.texture_spatial_shape,
             "batch_size": decoded.texture_batch_size,
@@ -317,7 +415,7 @@ def export_decoded_ovoxel_glb(
         if resolved_source_coordinate_system == GLTF_Y_UP
         else "(x,y,z)->(x,z,-y)"
     )
-    sample("after_load_npz")
+    sample("after_load_npz" if source_dir is not None else "after_validate_inputs")
 
     resolved_grid_size = _resolve_positive_int(
         grid_size,
@@ -350,7 +448,10 @@ def export_decoded_ovoxel_glb(
     )
     diagnostics["stages"]["extract_mesh"].update(_mesh_shape(mesh, "source"))
     del shape_coordinates, shape_fields
-    gc.collect()
+    if in_memory_mode:
+        clear_mlx_cache()
+    else:
+        gc.collect()
     sample("after_extract_mesh")
 
     pre_metrics = _timed_stage(
@@ -908,7 +1009,10 @@ def export_decoded_ovoxel_glb(
             "raw_coverage_status": baked.raw_coverage_status,
         }
     del texture_coordinates, texture_attributes, source_projection_vertices, source_projection_faces
-    gc.collect()
+    if in_memory_mode:
+        clear_mlx_cache()
+    else:
+        gc.collect()
     sample("after_texture_bake")
 
     if reference is not None:
@@ -978,8 +1082,8 @@ def export_decoded_ovoxel_glb(
             material_name=f"{model_identity['asset_prefix']}_PBR",
             metadata={
                 "pipeline_type": decoded_metadata_value(diagnostics, "pipeline_type"),
-                "shape_decoder_artifact": str(shape_path),
-                "texture_decoder_artifact": str(texture_path),
+                "shape_decoder_artifact": str(shape_path) if shape_path is not None else "in_memory",
+                "texture_decoder_artifact": str(texture_path) if texture_path is not None else "in_memory",
                 "texture_size": int(baked.texture_size),
                 "target_faces": resolved_target_faces,
                 "quality_preset": resolved_quality_preset,
@@ -1121,8 +1225,23 @@ def _resolve_positive_int(*values: Any, default: int, name: str) -> int:
     return int(default)
 
 
+def _ensure_validated_decoded_ovoxel(decoded: DecodedOVoxelInputs) -> DecodedOVoxelInputs:
+    return build_decoded_ovoxel_inputs(
+        decoded.shape_coordinates,
+        decoded.shape_fields,
+        decoded.texture_coordinates,
+        decoded.texture_attributes,
+        shape_metadata=decoded.shape_metadata,
+        texture_metadata=decoded.texture_metadata,
+        texture_spatial_shape=decoded.texture_spatial_shape,
+        texture_batch_size=decoded.texture_batch_size,
+        texture_decode_resolution=decoded.texture_decode_resolution,
+        texture_voxel_size=decoded.texture_voxel_size,
+    )
+
+
 def _resolve_ovoxel_export_settings(
-    decoded_dir: Path,
+    decoded_dir: Path | None,
     model_family: str,
     quality_preset: str,
     target_faces: int | None,
@@ -1133,7 +1252,7 @@ def _resolve_ovoxel_export_settings(
     has_pixal3d_profile = model_family == "pixal3d"
     reference = (
         _load_pixal3d_reference_trace(decoded_dir, fixture_manifest=fixture_manifest)
-        if has_pixal3d_profile
+        if has_pixal3d_profile and decoded_dir is not None
         else None
     )
     if target_faces is not None:
@@ -1242,6 +1361,7 @@ validate_pixal3d_decoded = validate_decoded_ovoxel
 
 
 __all__ = [
+    "DecodedOVoxelHandoff",
     "DecodedOVoxelInputs",
     "NativeGlbArtifact",
     "NativeUvMesh",

@@ -7,7 +7,9 @@ Input:
 
 Production defaults:
     pipeline type 512, model-config SLat sampler steps, 1024 texture,
-    200k GLB face target, and SpatialKit high-quality export.
+    200k GLB face target, SpatialKit high-quality export, and automatic
+    in-memory decoded O-Voxel handoff on Macs above 64 GiB unified memory
+    (pass --save-decoded to persist decoded/*.npz).
 
     Do not pass --slat-steps for quality runs. Use --slat-steps 1 only for
     smoke tests where broken-looking geometry is acceptable.
@@ -103,6 +105,12 @@ def main(argv: list[str] | None = None) -> int:
         default=PRODUCTION_GLB_TARGET_FACES,
         help="postprocess target before GLB export; 200000 is recommended for quality runs",
     )
+    parser.add_argument(
+        "--save-decoded",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="persist decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+    )
     args = parser.parse_args(argv)
 
     from mlx_spatial.trellis2_inference import Trellis2InferencePipeline
@@ -122,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         glb_target_faces=args.glb_target_faces,
         glb_diagnostics_path=args.glb_diagnostics_path,
         retain_trace_payloads=False,
+        save_decoded=args.save_decoded,
     )
     _write_trace(trace_output, result.trace)
 
@@ -147,13 +156,17 @@ def _print_effective_settings(args: argparse.Namespace, output: Path, trace_outp
         and args.texture_size == PRODUCTION_TEXTURE_SIZE
         and args.glb_target_faces == PRODUCTION_GLB_TARGET_FACES
     )
+    save_decoded_mode = (
+        "auto" if args.save_decoded is None else ("disk" if args.save_decoded else "in-memory")
+    )
     print(f"profile={'production-like' if is_production_like else 'custom'}", flush=True)
     print(
         "settings="
         f"pipeline_type={args.pipeline_type} "
         f"slat_steps={slat_steps} "
         f"texture_size={args.texture_size} "
-        f"glb_target_faces={args.glb_target_faces}",
+        f"glb_target_faces={args.glb_target_faces} "
+        f"save_decoded={save_decoded_mode}",
         flush=True,
     )
     print(f"output={output}", flush=True)

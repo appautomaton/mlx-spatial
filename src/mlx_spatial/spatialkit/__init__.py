@@ -9,7 +9,9 @@ from ._native import (
     validate_pixal3d_texture_attributes,
 )
 from .contracts import (
+    DecodedOVoxelHandoff,
     DecodedOVoxelInputs,
+    build_decoded_ovoxel_inputs,
     load_decoded_ovoxel_npz,
     validate_decoded_ovoxel,
     validate_ovoxel_shape_fields,
@@ -50,6 +52,7 @@ from .texture import (
 from .uv import NativeUvMesh, make_face_atlas_uvs, make_native_chart_uvs, make_reference_uvs
 
 __all__ = [
+    "DecodedOVoxelHandoff",
     "DecodedOVoxelInputs",
     "NativeMesh",
     "NativeGlbArtifact",
@@ -62,6 +65,7 @@ __all__ = [
     "backend_info",
     "bake_pbr_texture",
     "bidirectional_surface_distance_metrics",
+    "build_decoded_ovoxel_inputs",
     "clean_mesh",
     "compare_textured_glbs",
     "coverage_status_histogram",
