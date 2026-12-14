@@ -3,17 +3,21 @@ name: Tests
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   test:
-    name: Routine pytest
-    runs-on: macos-15
+    name: Routine pytest (macOS 27 / Xcode 27)
+    runs-on: xcode-27
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -33,11 +37,31 @@ jobs:
       - name: Create test scratch directory
         run: |
           scratch_root="$(mktemp -d /tmp/mlx-spatial-ci.XXXXXX)"
-          mkdir -p "$scratch_root/artifacts/pytest" "$scratch_root/cache"
+          mkdir -p "$scratch_root/artifacts/pytest" "$scratch_root/cache" "$scratch_root/dist"
           echo "MLX_SPATIAL_TEST_SCRATCH=$scratch_root" >> "$GITHUB_ENV"
           echo "PYTHONPYCACHEPREFIX=$scratch_root/cache/pycache" >> "$GITHUB_ENV"
           echo "UV_CACHE_DIR=$scratch_root/cache/uv" >> "$GITHUB_ENV"
 
+      - name: Verify lockfile and git hygiene
+        run: |
+          uv lock --check
+          uv run python scripts/packaging/check_release_artifacts.py --git-hygiene
+
+      - name: Smoke-test integrated SpatialKit native backend
+        run: >-
+          uv run python -c
+          "from mlx_spatial.spatialkit import backend_info; info = backend_info(); assert info['native'], info; print(info)"
+
       - name: Run routine tests
         timeout-minutes: 10
-        run: uv run pytest --basetemp "$MLX_SPATIAL_TEST_SCRATCH/artifacts/pytest"
+        run: uv run pytest -rs --basetemp "$MLX_SPATIAL_TEST_SCRATCH/artifacts/pytest"
+
+      - name: Verify sdist and wheel packaging
+        timeout-minutes: 10
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          uv build --out-dir "$MLX_SPATIAL_TEST_SCRATCH/dist"
+          uv run python scripts/packaging/check_release_artifacts.py \
+            "$MLX_SPATIAL_TEST_SCRATCH"/dist/mlx_spatial-*.tar.gz \
+            "$MLX_SPATIAL_TEST_SCRATCH"/dist/mlx_spatial-*.whl
