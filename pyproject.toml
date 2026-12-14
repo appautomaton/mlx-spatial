@@ -35,7 +35,7 @@ classifiers = [
 ]
 dependencies = [
     "fast-simplification>=0.1.13",
-    "mlx>=0.32.0,<0.33",
+    "mlx>=0.32.5,<0.34",
     "numpy",
     "pillow>=12.2.0",
     "pyyaml>=6.0",
@@ -96,6 +96,7 @@ exclude = [
     "/.claude",
     "/.codex",
     "/.opencode",
+    "/.local-dev",
     "/.pytest_cache",
     "/.ruff_cache",
     "/.venv",

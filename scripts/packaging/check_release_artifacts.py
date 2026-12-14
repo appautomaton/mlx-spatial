@@ -16,6 +16,7 @@ BLOCKED_PATH_PARTS = {
     ".antigravitycli",
     ".claude",
     ".codex",
+    ".local-dev",
     ".opencode",
     ".pytest_cache",
     ".ruff_cache",
