@@ -104,6 +104,14 @@ RMBG2_ASSETS = ModelAssetManifest(
     ),
 )
 
+VGGT_OMEGA_ASSETS = ModelAssetManifest(
+    name="VGGT-Omega",
+    root_hint="weights/vggt-omega",
+    required_paths=(
+        "vggt_omega_1b_512.pt",
+    ),
+)
+
 
 def validate_model_assets(
     root: str | Path,

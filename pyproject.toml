@@ -65,6 +65,7 @@ mlx-spatial-lito-prune = "mlx_spatial.lito_quantization:prune_main"
 mlx-spatial-lito-quantize = "mlx_spatial.lito_quantization:main"
 mlx-spatial-mapanything = "mlx_spatial.mapanything:main"
 mlx-spatial-pixal3d = "mlx_spatial.pixal3d:main"
+mlx-spatial-vggt-omega = "mlx_spatial.vggt_omega:main"
 
 [tool.scikit-build]
 minimum-version = "1.0"

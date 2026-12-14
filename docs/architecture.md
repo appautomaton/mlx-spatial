@@ -205,6 +205,31 @@ Pixal3D reuses `trellis2_sparse_structure.py`, `trellis2_slat.py`, and
 converge on `ovoxel_artifacts.py`, `ovoxel_export.py`, and SpatialKit; decoded
 metadata preserves model-specific coordinate systems and GLB labels.
 
+## VGGT-Omega Boundary
+
+Entry point: `mlx_spatial.vggt_omega:main`, exposed as `mlx-spatial-vggt-omega`.
+
+VGGT-Omega is a Torch-free multi-view camera, depth, and point-cloud pipeline
+that streams tensors directly from the official `facebook/VGGT-Omega` `.pt`
+archive via `torch_checkpoint.iter_torch_zip_tensors` with optional in-RAM INT8
+affine quantization (`bfloat16` scales, `group_size=64` or `128`) so no
+quantized shadow checkpoint is written to SSD. See `docs/vggt-omega.md` for
+calibration measurements and CLI usage.
+
+Main modules:
+
+- `vggt_omega.py`: CLI command routing for download, validate, inspect, reconstruct, and calibrate.
+- `vggt_omega_assets.py`: header-only `.pt` validation, component inventory, and architecture inference.
+- `vggt_omega_preprocess.py`: image discovery, alpha-over-white compositing, aspect cropping, patch-16 resizing, and white center padding.
+- `vggt_omega_quant.py`: runtime precision resolver, 16-bit-scale INT8 NAX linear quantizer, and linear dispatch.
+- `vggt_omega_layers.py`: `mx.fast.layer_norm`, 2D RoPE with `normalize_coords="max"`, `SelfAttentionBlock`, separable NHWC bilinear resize, `pixel_shuffle_nhwc`, and DPT UV embeddings.
+- `vggt_omega_aggregator.py`: streaming DINOv3 patch encoder and 24-layer alternating frame/inter-frame aggregator with register-only bypass.
+- `vggt_omega_heads.py`: streaming `CameraHead` and pure NHWC `float32` DPT `DenseHead`.
+- `vggt_omega_geometry.py`: quaternion/matrix conversion, 9D pose decoding, SE(3) inversion, depth unprojection, and confidence masking.
+- `vggt_omega_export.py`: `cameras.json`, `scene.npz`, and binary colored `.ply` point-cloud writers.
+- `vggt_omega_inference.py`: staged pipeline orchestration, optional `staged_unload` memory release, trace snapshots, and artifact export.
+- `vggt_omega_calibration.py`: zero-SSD sequential in-RAM KLD and 3D geometry calibration across precision candidates.
+
 ## CLI And Script Split
 
 Package CLIs under `[project.scripts]` are the supported runtime surfaces. Repository scripts under `scripts/` are readable wrappers and maintenance tools that encode recommended settings for users and maintainers.
