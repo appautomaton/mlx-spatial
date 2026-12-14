@@ -30,6 +30,10 @@ ROUTINE_PIPELINE_GUARDS = {
         "tests/test_trellis2_golden_fixture.py",
         "test_miniature_int8_pipeline_emits_golden_trace_and_glb",
     ),
+    "vggt_omega": (
+        "tests/test_vggt_omega_pipeline.py",
+        "test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration",
+    ),
 }
 ROUTINE_EXCLUSION_MARKERS = {"heavy", "real_assets", "torch_parity"}
 

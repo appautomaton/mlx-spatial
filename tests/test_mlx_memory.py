@@ -20,9 +20,15 @@ def test_mlx_memory_helpers_are_safe_to_call():
 
     assert snapshot.active_bytes is None or snapshot.active_bytes >= 0
     assert snapshot.peak_bytes is None or snapshot.peak_bytes >= 0
+    assert snapshot.cache_bytes is None or snapshot.cache_bytes >= 0
     assert snapshot.as_dict() == {
         "active_bytes": snapshot.active_bytes,
         "peak_bytes": snapshot.peak_bytes,
+    }
+    assert snapshot.as_dict(include_cache=True) == {
+        "active_bytes": snapshot.active_bytes,
+        "peak_bytes": snapshot.peak_bytes,
+        "cache_bytes": snapshot.cache_bytes,
     }
 
 

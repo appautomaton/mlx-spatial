@@ -10,8 +10,8 @@ permissions:
 
 jobs:
   build:
-    name: Build release artifacts
-    runs-on: macos-15
+    name: Build release artifacts (macOS 27 / Xcode 27)
+    runs-on: xcode-27
     permissions:
       contents: read
     steps:
@@ -30,21 +30,28 @@ jobs:
           python-version: "3.13"
           prune-cache: true
 
+      - name: Verify lockfile and git hygiene
+        run: |
+          uv lock --check
+          uv run python scripts/packaging/check_release_artifacts.py --git-hygiene
+
       - name: Build package
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           rm -rf dist
           uv build
 
       - name: Check package artifacts
         run: |
-          python scripts/packaging/check_release_artifacts.py \
+          uv run python scripts/packaging/check_release_artifacts.py \
             dist/mlx_spatial-*.tar.gz \
             dist/mlx_spatial-*.whl
 
       - name: Smoke-test integrated native backend
         run: >-
           uv run python -c
-          "from mlx_spatial.spatialkit import backend_info; info = backend_info(); assert info['native']; print(info)"
+          "from mlx_spatial.spatialkit import backend_info; info = backend_info(); assert info['native'], info; print(info)"
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v7.0.1

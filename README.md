@@ -28,6 +28,7 @@ mlx-spatial is an [App Automaton](https://appautomaton.com) project. The `appaut
 | **LiTo** | image → 3D Gaussian splat | object-centric RGB/RGBA | 3DGS PLY | ✅ Stable |
 | **MapAnything** | multi-view scene bundle | related scene views | scene `.npz` (depth, cameras, world points) | ✅ Stable |
 | **Pixal3D** | projection-conditioned image → 3D | object-centric RGB/RGBA | trace + NPZ artifacts, textured GLB | 🚧 In development |
+| **VGGT-Omega** | multi-view camera, depth & point cloud | multi-view scene frames | `cameras.json`, `scene.npz`, colored `.ply`, `trace.json` | ✅ Stable |
 
 **Status:** ✅ Stable = checkpoint-backed, release-ready path · 🚧 In development = checkpoint-backed but not yet release-ready; API and defaults may change.
 
@@ -39,6 +40,7 @@ Pipeline notes:
 - **LiTo** — outputs a Gaussian-splat PLY (not a mesh); open it in a 3DGS-aware viewer.
 - **MapAnything** — outputs a scene `.npz` tensor bundle (not a mesh or splat); uses public `facebook/map-anything` weights.
 - **Pixal3D** — checkpoint-backed MLX inference exists; native export defaults and the production-equivalence gate remain in development. See [docs/pixal3d.md](docs/pixal3d.md).
+- **VGGT-Omega** — streams directly from the official `facebook/VGGT-Omega` `.pt` checkpoint in RAM with optional in-RAM INT8 NAX quantization and zero SSD weight copies. See [docs/vggt-omega.md](docs/vggt-omega.md).
 
 ## Requirements
 
@@ -76,6 +78,7 @@ uv run mlx-spatial-hyworld2 --help
 uv run mlx-spatial-lito --help
 uv run mlx-spatial-mapanything --help
 uv run mlx-spatial-pixal3d --help
+uv run mlx-spatial-vggt-omega --help
 ```
 
 The `scripts/` wrappers are the easiest starting point — they encode recommended settings. See [scripts/README.md](scripts/README.md).
@@ -94,6 +97,7 @@ weights/hy-world-2/
 weights/map-anything/
 weights/pixal3d/
 weights/naf/
+weights/vggt-omega/
 ```
 
 **Converted MLX bundles** (SAM3D, LiTo) — download, then validate:

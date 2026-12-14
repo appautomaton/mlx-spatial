@@ -7,7 +7,12 @@ import weakref
 import numpy as np
 import pytest
 
-from mlx_spatial.coordinate_systems import GLTF_Y_UP, TRELLIS_Z_UP, vertices_to_gltf_y_up
+from mlx_spatial.coordinate_systems import (
+    GLTF_Y_UP,
+    OPENCV_Y_DOWN,
+    TRELLIS_Z_UP,
+    vertices_to_gltf_y_up,
+)
 from mlx_spatial.spatialkit import (
     DecodedOVoxelHandoff,
     build_decoded_ovoxel_inputs,
@@ -150,6 +155,10 @@ def test_vertices_to_gltf_y_up_applies_trellis_reference_rotation() -> None:
     np.testing.assert_array_equal(
         vertices_to_gltf_y_up(vertices, source_coordinate_system=GLTF_Y_UP),
         vertices,
+    )
+    np.testing.assert_array_equal(
+        vertices_to_gltf_y_up(vertices, source_coordinate_system=OPENCV_Y_DOWN),
+        np.array([[1.0, -2.0, -3.0], [-4.0, 5.0, 6.0]], dtype=np.float32),
     )
 
 
