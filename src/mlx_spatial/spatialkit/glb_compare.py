@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import struct
-import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+import numpy as np
+from PIL import Image
 
 
 @dataclass(frozen=True)
@@ -18,11 +23,11 @@ class GlbPayload:
 
 
 @dataclass(frozen=True)
-class PngPixels:
-    width: int
-    height: int
-    channels: int
-    rows: list[bytes]
+class _GlbHeader:
+    file_size: int
+    document: dict[str, Any]
+    bin_start: int
+    bin_length: int
 
 
 @dataclass(frozen=True)
@@ -65,64 +70,79 @@ class PngCoverage:
 def inspect_glb(path: str | Path) -> dict[str, Any]:
     """Inspect GLB mesh/material/image structure and embedded PNG coverage."""
 
-    glb_path = Path(path)
-    payload = parse_glb(glb_path.read_bytes())
-    document = payload.document
-    primitive_summaries = []
-    total_faces = 0
-    total_indices = 0
-    total_vertices = 0
-    for mesh_index, mesh in enumerate(document.get("meshes", [])):
-        for primitive_index, primitive in enumerate(mesh.get("primitives", [])):
-            attributes = primitive.get("attributes", {})
-            position_accessor = _accessor(document, attributes.get("POSITION"))
-            normal_accessor = _accessor(document, attributes.get("NORMAL"))
-            texcoord_accessor = _accessor(document, attributes.get("TEXCOORD_0"))
-            indices_accessor = _accessor(document, primitive.get("indices"))
-            vertex_count = int(position_accessor.get("count", 0)) if position_accessor is not None else 0
-            normal_count = int(normal_accessor.get("count", 0)) if normal_accessor is not None else 0
-            texcoord_count = int(texcoord_accessor.get("count", 0)) if texcoord_accessor is not None else 0
-            index_count = int(indices_accessor.get("count", 0)) if indices_accessor is not None else 0
-            face_count = index_count // 3
-            total_vertices += vertex_count
-            total_indices += index_count
-            total_faces += face_count
-            primitive_summaries.append(
-                {
-                    "mesh_index": mesh_index,
-                    "primitive_index": primitive_index,
-                    "material": primitive.get("material"),
-                    "vertex_count": vertex_count,
-                    "normal_count": normal_count,
-                    "texcoord_count": texcoord_count,
-                    "index_count": index_count,
-                    "face_count": face_count,
-                    "indices_component_type": indices_accessor.get("componentType")
-                    if indices_accessor is not None
-                    else None,
-                    "indices_min": indices_accessor.get("min") if indices_accessor is not None else None,
-                    "indices_max": indices_accessor.get("max") if indices_accessor is not None else None,
-                    "has_normals": normal_accessor is not None,
-                    "attributes": sorted(str(name) for name in attributes),
-                }
-            )
+    summary, _ = _inspect_glb_file(Path(path))
+    return summary
 
-    images = _image_summaries(document, payload.bin_blob)
-    textures = document.get("textures", [])
-    return {
-        "path": str(glb_path),
-        "bytes": int(glb_path.stat().st_size),
-        "mesh_count": len(document.get("meshes", [])),
-        "material_count": len(document.get("materials", [])),
-        "texture_count": len(textures),
-        "image_count": len(document.get("images", [])),
-        "primitive_count": len(primitive_summaries),
-        "total_vertices": total_vertices,
-        "total_indices": total_indices,
-        "total_faces": total_faces,
-        "primitives": primitive_summaries,
-        "images": images,
-    }
+
+def inspect_glb_in_memory(
+    path: str | Path,
+    *,
+    base_color_rgba: np.ndarray | None = None,
+    metallic_roughness: np.ndarray | None = None,
+    images_by_name: Mapping[str, np.ndarray] | None = None,
+    glb_bytes: int | None = None,
+    document: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect an exported GLB using its JSON header and in-memory texture arrays.
+
+    Produces the exact same dictionary schema as ``inspect_glb(path)`` without
+    reading back the BIN/PNG payload from disk or decoding embedded PNGs.
+    """
+
+    glb_path = Path(path)
+    in_memory_images: dict[str, np.ndarray] = {}
+    if images_by_name is not None:
+        in_memory_images.update(images_by_name)
+    if base_color_rgba is not None:
+        in_memory_images["baseColorTexture"] = base_color_rgba
+    if metallic_roughness is not None:
+        in_memory_images["metallicRoughnessTexture"] = metallic_roughness
+
+    if document is None:
+        with glb_path.open("rb") as handle:
+            header = _read_glb_header(handle)
+        doc = header.document
+        file_size = header.file_size
+        if glb_bytes is not None and int(glb_bytes) != file_size:
+            raise ValueError("GLB file size does not match expected byte count")
+        bin_length = header.bin_length
+    else:
+        doc = document
+        if glb_bytes is not None:
+            file_size = int(glb_bytes)
+            if glb_path.is_file() and int(glb_path.stat().st_size) != file_size:
+                raise ValueError("GLB file size does not match expected byte count")
+        else:
+            file_size = int(glb_path.stat().st_size)
+        buffers = doc.get("buffers", [])
+        if buffers and not isinstance(buffers[0], dict):
+            raise ValueError("GLB buffers[0] must be a JSON object")
+        bin_length = int(buffers[0].get("byteLength", 0)) if buffers else 0
+
+    images: list[dict[str, Any]] = []
+    for index, image in enumerate(doc.get("images", [])):
+        summary: dict[str, Any] = {
+            "index": index,
+            "name": image.get("name"),
+            "mime_type": image.get("mimeType"),
+            "buffer_view": image.get("bufferView"),
+        }
+        if image.get("mimeType") == "image/png" and isinstance(image.get("bufferView"), int):
+            _image_buffer_view_range(doc, bin_length, index)
+            image_name = image.get("name")
+            if not isinstance(image_name, str) or image_name not in in_memory_images:
+                raise ValueError(f"missing in-memory image array for GLB image: {image_name!r}")
+            coverage, stats = _array_coverage_and_stats(in_memory_images[image_name])
+            summary["coverage"] = coverage.as_dict()
+            summary["stats"] = stats
+        images.append(summary)
+
+    return _build_glb_inspection(
+        glb_path,
+        file_size=file_size,
+        document=doc,
+        images=images,
+    )
 
 
 def compare_textured_glbs(
@@ -133,8 +153,9 @@ def compare_textured_glbs(
 ) -> dict[str, Any]:
     """Compare GLB structure and embedded textures without claiming render proof."""
 
-    candidate = inspect_glb(candidate_path)
-    reference = inspect_glb(reference_path)
+    capture_names = {"baseColorTexture"} if output_dir is not None else None
+    candidate, candidate_pngs = _inspect_glb_file(Path(candidate_path), capture_image_names=capture_names)
+    reference, reference_pngs = _inspect_glb_file(Path(reference_path), capture_image_names=capture_names)
     candidate_base = _image_by_name(candidate, "baseColorTexture")
     reference_base = _image_by_name(reference, "baseColorTexture")
     candidate_mr = _image_by_name(candidate, "metallicRoughnessTexture")
@@ -158,9 +179,15 @@ def compare_textured_glbs(
     )
     candidate_roughness_low_ratio = candidate_mr_stats.get("channel_1_low_51_ratio")
     reference_roughness_low_ratio = reference_mr_stats.get("channel_1_low_51_ratio")
+    candidate_width = candidate_base.get("coverage", {}).get("width")
+    candidate_height = candidate_base.get("coverage", {}).get("height")
+    reference_width = reference_base.get("coverage", {}).get("width")
+    reference_height = reference_base.get("coverage", {}).get("height")
     texture_resolution_match = (
-        candidate_base.get("coverage", {}).get("width") == reference_base.get("coverage", {}).get("width")
-        and candidate_base.get("coverage", {}).get("height") == reference_base.get("coverage", {}).get("height")
+        candidate_width is not None
+        and candidate_height is not None
+        and candidate_width == reference_width
+        and candidate_height == reference_height
     )
     dark_ratio_max = _relative_ratio_ceiling(reference_dark_ratio, absolute=0.15, delta=0.15)
     gray_ratio_max = _relative_ratio_ceiling(reference_gray_ratio, absolute=0.35, delta=0.25)
@@ -282,250 +309,494 @@ def compare_textured_glbs(
             candidate_path=Path(candidate_path),
             reference_path=Path(reference_path),
             output_dir=Path(output_dir),
+            candidate_base_color_png=candidate_pngs.get("baseColorTexture"),
+            reference_base_color_png=reference_pngs.get("baseColorTexture"),
         )
     return report
 
 
-def parse_glb(payload: bytes) -> GlbPayload:
+def parse_glb(payload: bytes | bytearray | memoryview) -> GlbPayload:
     """Parse a GLB 2.0 payload into JSON and BIN chunks."""
 
-    if len(payload) < 20:
+    view = memoryview(payload)
+    total_size = len(view)
+    if total_size < 20:
         raise ValueError("GLB payload is too small")
-    magic, version, total_length = struct.unpack_from("<III", payload, 0)
+    magic, version, total_length = struct.unpack_from("<III", view, 0)
     if magic != 0x46546C67:
         raise ValueError("GLB magic is invalid")
     if version != 2:
         raise ValueError("only GLB version 2 is supported")
-    if total_length != len(payload):
+    if total_length != total_size:
         raise ValueError("GLB total length does not match payload size")
-    json_length, json_type = struct.unpack_from("<I4s", payload, 12)
+    json_length, json_type = struct.unpack_from("<I4s", view, 12)
     if json_type != b"JSON":
         raise ValueError("GLB first chunk must be JSON")
     json_start = 20
     json_end = json_start + json_length
-    if json_end > len(payload):
+    if json_end > total_size:
         raise ValueError("GLB JSON chunk extends past payload")
-    document = json.loads(payload[json_start:json_end].rstrip(b" ").decode("utf-8"))
-    if json_end == len(payload):
+    document = json.loads(bytes(view[json_start:json_end]).rstrip(b" ").decode("utf-8"))
+    if json_end == total_size:
         return GlbPayload(document=document, bin_blob=b"")
-    if json_end + 8 > len(payload):
+    if json_end + 8 > total_size:
         raise ValueError("GLB BIN chunk header is truncated")
-    bin_length, bin_type = struct.unpack_from("<I4s", payload, json_end)
+    bin_length, bin_type = struct.unpack_from("<I4s", view, json_end)
     if bin_type != b"BIN\x00":
         raise ValueError("GLB second chunk must be BIN")
     bin_start = json_end + 8
-    if bin_start + bin_length != len(payload):
+    if bin_start + bin_length != total_size:
         raise ValueError("GLB BIN chunk length does not match payload size")
-    return GlbPayload(document=document, bin_blob=payload[bin_start:])
+    bin_blob = payload[bin_start:] if isinstance(payload, bytes) else bytes(view[bin_start:])
+    return GlbPayload(document=document, bin_blob=bin_blob)
 
 
 def glb_image_payload(payload: GlbPayload, image_index: int) -> bytes:
     """Return an embedded GLB image payload by image index."""
 
-    images = payload.document.get("images", [])
+    bin_view = memoryview(payload.bin_blob)
+    start, length = _image_buffer_view_range(payload.document, len(bin_view), image_index)
+    return bytes(bin_view[start : start + length])
+
+
+def glb_named_image_payload(path: str | Path, image_name: str) -> bytes:
+    """Return an embedded GLB PNG payload by image name."""
+
+    with Path(path).open("rb") as handle:
+        header = _read_glb_header(handle)
+        for index, image in enumerate(header.document.get("images", [])):
+            if image.get("name") == image_name:
+                start, length = _image_buffer_view_range(header.document, header.bin_length, index)
+                handle.seek(header.bin_start + start)
+                image_payload = handle.read(length)
+                if len(image_payload) != length:
+                    raise ValueError("GLB image bufferView extends past BIN chunk")
+                return image_payload
+    raise ValueError(f"GLB image not found: {image_name}")
+
+
+def png_coverage(png: bytes | bytearray | memoryview) -> PngCoverage:
+    """Measure nonzero alpha/RGB coverage for 8-bit RGB or RGBA PNGs."""
+
+    pixels = _decode_png(png)
+    return _array_coverage(pixels)
+
+
+def _read_glb_header(handle: BinaryIO) -> _GlbHeader:
+    handle.seek(0, os.SEEK_END)
+    file_size = int(handle.tell())
+    handle.seek(0)
+    if file_size < 20:
+        raise ValueError("GLB payload is too small")
+    header = handle.read(20)
+    if len(header) < 20:
+        raise ValueError("GLB payload is too small")
+    magic, version, total_length = struct.unpack_from("<III", header, 0)
+    if magic != 0x46546C67:
+        raise ValueError("GLB magic is invalid")
+    if version != 2:
+        raise ValueError("only GLB version 2 is supported")
+    if total_length != file_size:
+        raise ValueError("GLB total length does not match payload size")
+    json_length, json_type = struct.unpack_from("<I4s", header, 12)
+    if json_type != b"JSON":
+        raise ValueError("GLB first chunk must be JSON")
+    json_start = 20
+    json_end = json_start + json_length
+    if json_end > file_size:
+        raise ValueError("GLB JSON chunk extends past payload")
+    json_bytes = handle.read(json_length)
+    if len(json_bytes) != json_length:
+        raise ValueError("GLB JSON chunk extends past payload")
+    document = json.loads(json_bytes.rstrip(b" ").decode("utf-8"))
+    if json_end == file_size:
+        return _GlbHeader(file_size=file_size, document=document, bin_start=json_end, bin_length=0)
+    if json_end + 8 > file_size:
+        raise ValueError("GLB BIN chunk header is truncated")
+    bin_header = handle.read(8)
+    if len(bin_header) < 8:
+        raise ValueError("GLB BIN chunk header is truncated")
+    bin_length, bin_type = struct.unpack_from("<I4s", bin_header, 0)
+    if bin_type != b"BIN\x00":
+        raise ValueError("GLB second chunk must be BIN")
+    bin_start = json_end + 8
+    if bin_start + bin_length != file_size:
+        raise ValueError("GLB BIN chunk length does not match payload size")
+    return _GlbHeader(
+        file_size=file_size,
+        document=document,
+        bin_start=bin_start,
+        bin_length=bin_length,
+    )
+
+
+def _image_buffer_view_range(
+    document: dict[str, Any],
+    bin_length: int,
+    image_index: int,
+) -> tuple[int, int]:
+    images = document.get("images", [])
     if image_index < 0 or image_index >= len(images):
         raise ValueError(f"GLB image index out of range: {image_index}")
     image = images[image_index]
     if image.get("mimeType") != "image/png":
         raise ValueError("only embedded PNG images are supported")
     view_index = image.get("bufferView")
-    views = payload.document.get("bufferViews", [])
-    if not isinstance(view_index, int) or view_index < 0 or view_index >= len(views):
+    views = document.get("bufferViews", [])
+    if isinstance(view_index, bool) or not isinstance(view_index, int) or view_index < 0 or view_index >= len(views):
         raise ValueError("GLB image bufferView is invalid")
     view = views[view_index]
     start = int(view.get("byteOffset", 0))
-    end = start + int(view["byteLength"])
-    if start < 0 or end > len(payload.bin_blob):
+    length = int(view["byteLength"])
+    end = start + length
+    if start < 0 or length < 0 or end > bin_length:
         raise ValueError("GLB image bufferView extends past BIN chunk")
-    return payload.bin_blob[start:end]
+    return start, length
 
 
-def glb_named_image_payload(path: str | Path, image_name: str) -> bytes:
-    """Return an embedded GLB PNG payload by image name."""
+def _build_glb_inspection(
+    glb_path: Path,
+    *,
+    file_size: int,
+    document: dict[str, Any],
+    images: list[dict[str, Any]],
+) -> dict[str, Any]:
+    primitive_summaries = []
+    total_faces = 0
+    total_indices = 0
+    total_vertices = 0
+    for mesh_index, mesh in enumerate(document.get("meshes", [])):
+        for primitive_index, primitive in enumerate(mesh.get("primitives", [])):
+            attributes = primitive.get("attributes", {})
+            position_accessor = _accessor(document, attributes.get("POSITION"))
+            normal_accessor = _accessor(document, attributes.get("NORMAL"))
+            texcoord_accessor = _accessor(document, attributes.get("TEXCOORD_0"))
+            indices_accessor = _accessor(document, primitive.get("indices"))
+            vertex_count = int(position_accessor.get("count", 0)) if position_accessor is not None else 0
+            normal_count = int(normal_accessor.get("count", 0)) if normal_accessor is not None else 0
+            texcoord_count = int(texcoord_accessor.get("count", 0)) if texcoord_accessor is not None else 0
+            index_count = int(indices_accessor.get("count", 0)) if indices_accessor is not None else 0
+            face_count = index_count // 3
+            total_vertices += vertex_count
+            total_indices += index_count
+            total_faces += face_count
+            primitive_summaries.append(
+                {
+                    "mesh_index": mesh_index,
+                    "primitive_index": primitive_index,
+                    "material": primitive.get("material"),
+                    "vertex_count": vertex_count,
+                    "normal_count": normal_count,
+                    "texcoord_count": texcoord_count,
+                    "index_count": index_count,
+                    "face_count": face_count,
+                    "indices_component_type": indices_accessor.get("componentType")
+                    if indices_accessor is not None
+                    else None,
+                    "indices_min": indices_accessor.get("min") if indices_accessor is not None else None,
+                    "indices_max": indices_accessor.get("max") if indices_accessor is not None else None,
+                    "has_normals": normal_accessor is not None,
+                    "attributes": sorted(str(name) for name in attributes),
+                }
+            )
 
-    payload = parse_glb(Path(path).read_bytes())
-    for index, image in enumerate(payload.document.get("images", [])):
-        if image.get("name") == image_name:
-            return glb_image_payload(payload, index)
-    raise ValueError(f"GLB image not found: {image_name}")
+    textures = document.get("textures", [])
+    return {
+        "path": str(glb_path),
+        "bytes": int(file_size),
+        "mesh_count": len(document.get("meshes", [])),
+        "material_count": len(document.get("materials", [])),
+        "texture_count": len(textures),
+        "image_count": len(document.get("images", [])),
+        "primitive_count": len(primitive_summaries),
+        "total_vertices": total_vertices,
+        "total_indices": total_indices,
+        "total_faces": total_faces,
+        "primitives": primitive_summaries,
+        "images": images,
+    }
 
 
-def png_coverage(png: bytes) -> PngCoverage:
-    """Measure nonzero alpha/RGB coverage for 8-bit RGB or RGBA PNGs."""
+def _inspect_glb_file(
+    glb_path: Path,
+    *,
+    capture_image_names: set[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    captured: dict[str, bytes] = {}
+    with glb_path.open("rb") as handle:
+        header = _read_glb_header(handle)
+        document = header.document
+        images: list[dict[str, Any]] = []
+        for index, image in enumerate(document.get("images", [])):
+            summary: dict[str, Any] = {
+                "index": index,
+                "name": image.get("name"),
+                "mime_type": image.get("mimeType"),
+                "buffer_view": image.get("bufferView"),
+            }
+            if image.get("mimeType") == "image/png" and isinstance(image.get("bufferView"), int):
+                start, length = _image_buffer_view_range(document, header.bin_length, index)
+                handle.seek(header.bin_start + start)
+                image_payload = handle.read(length)
+                if len(image_payload) != length:
+                    raise ValueError("GLB image bufferView extends past BIN chunk")
+                pixels = _decode_png(image_payload)
+                coverage, stats = _array_coverage_and_stats(pixels)
+                del pixels
+                summary["coverage"] = coverage.as_dict()
+                summary["stats"] = stats
+                image_name = image.get("name")
+                if (
+                    capture_image_names
+                    and isinstance(image_name, str)
+                    and image_name in capture_image_names
+                    and image_name not in captured
+                ):
+                    captured[image_name] = image_payload
+                del image_payload
+            images.append(summary)
+    return (
+        _build_glb_inspection(
+            glb_path,
+            file_size=header.file_size,
+            document=document,
+            images=images,
+        ),
+        captured,
+    )
 
-    pixels = _decode_png(png)
-    alpha_nonzero = 0
+
+def _validate_png_header(png: bytes | bytearray | memoryview) -> tuple[int, int, int]:
+    view = memoryview(png)
+    total_len = len(view)
+    if total_len < 8 or bytes(view[:8]) != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("PNG signature is invalid")
+    pos = 8
+    width = 0
+    height = 0
+    color_type = -1
+    chunk_index = 0
+    saw_ihdr = False
+    has_idat = False
+    saw_iend = False
+    while pos < total_len:
+        if pos + 8 > total_len:
+            raise ValueError("PNG chunk header is truncated")
+        length = struct.unpack_from(">I", view, pos)[0]
+        pos += 4
+        chunk_type = bytes(view[pos : pos + 4])
+        pos += 4
+        if pos + length + 4 > total_len:
+            raise ValueError("PNG chunk crc is truncated")
+        if chunk_type == b"IHDR":
+            if chunk_index != 0 or saw_ihdr:
+                raise ValueError("PNG IHDR must be the first and only IHDR chunk")
+            if length != 13:
+                raise ValueError("PNG IHDR chunk length is invalid")
+            width, height, bit_depth, color_type, compression, filter_method, interlace = (
+                struct.unpack_from(">IIBBBBB", view, pos)
+            )
+            if width <= 0 or height <= 0:
+                raise ValueError("PNG IHDR dimensions are invalid")
+            if (
+                bit_depth != 8
+                or color_type not in (2, 6)
+                or compression != 0
+                or filter_method != 0
+                or interlace != 0
+            ):
+                raise ValueError("only non-interlaced 8-bit RGB/RGBA PNGs are supported")
+            saw_ihdr = True
+        elif chunk_type == b"IDAT":
+            if length > 0:
+                has_idat = True
+        pos += length + 4
+        chunk_index += 1
+        if chunk_type == b"IEND":
+            saw_iend = True
+            break
+    if not saw_ihdr:
+        raise ValueError("PNG IHDR is missing")
+    if not has_idat:
+        raise ValueError("PNG IDAT is missing")
+    if not saw_iend:
+        raise ValueError("PNG IEND is missing")
+    channels = 4 if color_type == 6 else 3
+    return width, height, channels
+
+
+def _decode_png(png: bytes | bytearray | memoryview) -> np.ndarray:
+    width, height, channels = _validate_png_header(png)
+    expected_mode = "RGBA" if channels == 4 else "RGB"
+    try:
+        with io.BytesIO(png) as stream, Image.open(stream) as image:
+            image.load()
+            if image.mode != expected_mode:
+                with image.convert(expected_mode) as converted:
+                    pixels = np.asarray(converted, dtype=np.uint8)
+            else:
+                pixels = np.asarray(image, dtype=np.uint8)
+    except Exception as exc:
+        raise ValueError(f"failed to decode PNG payload: {exc}") from exc
+    if pixels.shape != (height, width, channels):
+        raise ValueError(
+            f"decoded PNG shape {pixels.shape} does not match IHDR ({height}, {width}, {channels})"
+        )
+    return pixels
+
+
+def _array_coverage(pixels: np.ndarray) -> PngCoverage:
+    arr = np.asarray(pixels)
+    if arr.dtype != np.uint8:
+        raise ValueError(f"expected uint8 image array, got {arr.dtype}")
+    if arr.ndim != 3 or arr.shape[2] not in (3, 4) or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        raise ValueError("expected non-empty 8-bit RGB or RGBA image array")
+    height, width, channels = arr.shape
+    pixel_count = int(height * width)
+    has_alpha = channels == 4
+    alpha_nonzero = 0 if has_alpha else pixel_count
     rgb_nonzero = 0
     visible_rgb_nonzero = 0
-    for row in pixels.rows:
-        for pixel in range(0, len(row), pixels.channels):
-            r = row[pixel]
-            g = row[pixel + 1]
-            b = row[pixel + 2]
-            a = row[pixel + 3] if pixels.channels == 4 else 255
-            if a:
-                alpha_nonzero += 1
-            if r or g or b:
-                rgb_nonzero += 1
-                if a:
-                    visible_rgb_nonzero += 1
+
+    for row_start in range(0, height, 256):
+        chunk = arr[row_start : row_start + 256]
+        any_rgb = np.bitwise_or(chunk[:, :, 0], chunk[:, :, 1])
+        np.bitwise_or(any_rgb, chunk[:, :, 2], out=any_rgb)
+        chunk_rgb_nonzero = int(np.count_nonzero(any_rgb))
+        rgb_nonzero += chunk_rgb_nonzero
+        if has_alpha:
+            alpha = chunk[:, :, 3]
+            alpha_nonzero += int(np.count_nonzero(alpha))
+            np.minimum(any_rgb, alpha, out=any_rgb)
+            visible_rgb_nonzero += int(np.count_nonzero(any_rgb))
+        else:
+            visible_rgb_nonzero += chunk_rgb_nonzero
+
     return PngCoverage(
-        width=pixels.width,
-        height=pixels.height,
-        channels=pixels.channels,
-        pixel_count=pixels.width * pixels.height,
+        width=int(width),
+        height=int(height),
+        channels=int(channels),
+        pixel_count=pixel_count,
         alpha_nonzero_count=alpha_nonzero,
         rgb_nonzero_count=rgb_nonzero,
         visible_rgb_nonzero_count=visible_rgb_nonzero,
     )
 
 
-def _decode_png(png: bytes) -> PngPixels:
-    if png[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError("PNG signature is invalid")
-    pos = 8
-    width = 0
-    height = 0
-    color_type = -1
-    idat = bytearray()
-    while pos < len(png):
-        if pos + 8 > len(png):
-            raise ValueError("PNG chunk header is truncated")
-        length = struct.unpack(">I", png[pos : pos + 4])[0]
-        pos += 4
-        chunk_type = png[pos : pos + 4]
-        pos += 4
-        chunk = png[pos : pos + length]
-        pos += length
-        if pos + 4 > len(png):
-            raise ValueError("PNG chunk crc is truncated")
-        pos += 4
-        if chunk_type == b"IHDR":
-            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
-                ">IIBBBBB", chunk
-            )
-            if bit_depth != 8 or color_type not in (2, 6) or compression != 0 or filter_method != 0 or interlace != 0:
-                raise ValueError("only non-interlaced 8-bit RGB/RGBA PNGs are supported")
-        elif chunk_type == b"IDAT":
-            idat.extend(chunk)
-        elif chunk_type == b"IEND":
-            break
-    if width <= 0 or height <= 0:
-        raise ValueError("PNG IHDR is missing")
-    channels = 4 if color_type == 6 else 3
-    rows = _decode_png_rows(zlib.decompress(bytes(idat)), width, height, channels)
-    return PngPixels(
-        width=width,
-        height=height,
-        channels=channels,
-        rows=rows,
-    )
+def _array_coverage_and_stats(pixels: np.ndarray) -> tuple[PngCoverage, dict[str, Any]]:
+    arr = np.asarray(pixels)
+    if arr.dtype != np.uint8:
+        raise ValueError(f"expected uint8 image array, got {arr.dtype}")
+    if arr.ndim != 3 or arr.shape[2] not in (3, 4) or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        raise ValueError("expected non-empty 8-bit RGB or RGBA image array")
+    height, width, channels = arr.shape
+    pixel_count = int(height * width)
+    has_alpha = channels == 4
 
-
-def _png_stats(png: bytes) -> dict[str, Any]:
-    pixels = _decode_png(png)
-    sums = [0.0] * pixels.channels
-    low_51 = [0] * pixels.channels
-    visible_rgb_sum = [0.0, 0.0, 0.0]
-    visible_count = 0
+    alpha_nonzero = 0 if has_alpha else pixel_count
+    rgb_nonzero = 0
+    visible_rgb_nonzero = 0
+    sums = [0] * channels
+    low_51 = [0] * channels
+    visible_rgb_sum = [0, 0, 0]
     visible_dark = 0
     visible_grayish = 0
-    pixel_count = pixels.width * pixels.height
-    for row in pixels.rows:
-        for pixel in range(0, len(row), pixels.channels):
-            values = [row[pixel + channel] for channel in range(pixels.channels)]
-            for channel, value in enumerate(values):
-                sums[channel] += float(value)
-                if value < 51:
-                    low_51[channel] += 1
-            alpha = values[3] if pixels.channels == 4 else 255
-            if alpha:
-                rgb = values[:3]
-                visible_count += 1
-                for channel in range(3):
-                    visible_rgb_sum[channel] += float(rgb[channel])
-                if sum(rgb) / 3.0 < 16.0:
-                    visible_dark += 1
-                if max(rgb) - min(rgb) <= 16:
-                    visible_grayish += 1
-    result: dict[str, Any] = {
+
+    for row_start in range(0, height, 256):
+        chunk = arr[row_start : row_start + 256]
+        chunk_pixels = int(chunk.shape[0] * width)
+        r = chunk[:, :, 0]
+        g = chunk[:, :, 1]
+        b = chunk[:, :, 2]
+
+        chunk_sums = [0] * channels
+        for channel in range(channels):
+            ch = chunk[:, :, channel]
+            ch_sum = int(np.sum(ch, dtype=np.uint64))
+            chunk_sums[channel] = ch_sum
+            sums[channel] += ch_sum
+            low_51[channel] += int(np.count_nonzero(ch < 51))
+
+        any_rgb = np.bitwise_or(r, g)
+        np.bitwise_or(any_rgb, b, out=any_rgb)
+        chunk_rgb_nonzero = int(np.count_nonzero(any_rgb))
+        rgb_nonzero += chunk_rgb_nonzero
+
+        if has_alpha:
+            alpha = chunk[:, :, 3]
+            alpha_mask = alpha != 0
+            chunk_visible = int(np.count_nonzero(alpha_mask))
+            alpha_nonzero += chunk_visible
+            if chunk_visible == 0:
+                continue
+        else:
+            alpha = None
+            alpha_mask = None
+            chunk_visible = chunk_pixels
+
+        rgb_sum = r.astype(np.uint16)
+        rgb_sum += g
+        rgb_sum += b
+        dark_mask = rgb_sum < 48
+
+        rgb_max = np.maximum(r, g)
+        np.maximum(rgb_max, b, out=rgb_max)
+        rgb_min = np.minimum(r, g)
+        np.minimum(rgb_min, b, out=rgb_min)
+        rgb_max -= rgb_min
+        grayish_mask = rgb_max <= 16
+
+        if has_alpha and chunk_visible < chunk_pixels:
+            assert alpha is not None and alpha_mask is not None
+            np.minimum(any_rgb, alpha, out=any_rgb)
+            visible_rgb_nonzero += int(np.count_nonzero(any_rgb))
+            visible_rgb_sum[0] += int(np.sum(r, dtype=np.uint64, where=alpha_mask, initial=0))
+            visible_rgb_sum[1] += int(np.sum(g, dtype=np.uint64, where=alpha_mask, initial=0))
+            visible_rgb_sum[2] += int(np.sum(b, dtype=np.uint64, where=alpha_mask, initial=0))
+            dark_mask &= alpha_mask
+            visible_dark += int(np.count_nonzero(dark_mask))
+            grayish_mask &= alpha_mask
+            visible_grayish += int(np.count_nonzero(grayish_mask))
+        else:
+            visible_rgb_nonzero += chunk_rgb_nonzero
+            if has_alpha:
+                visible_rgb_sum[0] += chunk_sums[0]
+                visible_rgb_sum[1] += chunk_sums[1]
+                visible_rgb_sum[2] += chunk_sums[2]
+            visible_dark += int(np.count_nonzero(dark_mask))
+            visible_grayish += int(np.count_nonzero(grayish_mask))
+
+    if not has_alpha:
+        visible_rgb_sum = [sums[0], sums[1], sums[2]]
+
+    visible_count = alpha_nonzero
+    coverage = PngCoverage(
+        width=int(width),
+        height=int(height),
+        channels=int(channels),
+        pixel_count=pixel_count,
+        alpha_nonzero_count=alpha_nonzero,
+        rgb_nonzero_count=rgb_nonzero,
+        visible_rgb_nonzero_count=visible_rgb_nonzero,
+    )
+    stats: dict[str, Any] = {
         "visible_texel_count": visible_count,
         "visible_dark_rgb_ratio": _ratio(visible_dark, visible_count) if visible_count else None,
         "visible_grayish_rgb_ratio": _ratio(visible_grayish, visible_count) if visible_count else None,
+        "visible_rgb_mean": (
+            [float(value) / float(visible_count) for value in visible_rgb_sum]
+            if visible_count
+            else None
+        ),
     }
-    if visible_count:
-        result["visible_rgb_mean"] = [value / float(visible_count) for value in visible_rgb_sum]
-    else:
-        result["visible_rgb_mean"] = None
     for channel, total in enumerate(sums):
-        result[f"channel_{channel}_mean"] = total / float(pixel_count)
-        result[f"channel_{channel}_low_51_ratio"] = low_51[channel] / float(pixel_count)
-    return result
-
-
-def _decode_png_rows(raw: bytes, width: int, height: int, channels: int) -> list[bytes]:
-    row_bytes = width * channels
-    rows: list[bytes] = []
-    offset = 0
-    prior = bytes(row_bytes)
-    for _ in range(height):
-        if offset >= len(raw):
-            raise ValueError("PNG decompressed data ended early")
-        filter_type = raw[offset]
-        offset += 1
-        row = bytearray(raw[offset : offset + row_bytes])
-        if len(row) != row_bytes:
-            raise ValueError("PNG row is truncated")
-        offset += row_bytes
-        _unfilter_row(filter_type, row, prior, channels)
-        current = bytes(row)
-        rows.append(current)
-        prior = current
-    return rows
-
-
-def _unfilter_row(filter_type: int, row: bytearray, prior: bytes, bpp: int) -> None:
-    if filter_type == 0:
-        return
-    if filter_type == 1:
-        for idx, value in enumerate(row):
-            left = row[idx - bpp] if idx >= bpp else 0
-            row[idx] = (value + left) & 0xFF
-        return
-    if filter_type == 2:
-        for idx, value in enumerate(row):
-            row[idx] = (value + prior[idx]) & 0xFF
-        return
-    if filter_type == 3:
-        for idx, value in enumerate(row):
-            left = row[idx - bpp] if idx >= bpp else 0
-            up = prior[idx]
-            row[idx] = (value + ((left + up) >> 1)) & 0xFF
-        return
-    if filter_type == 4:
-        for idx, value in enumerate(row):
-            left = row[idx - bpp] if idx >= bpp else 0
-            up = prior[idx]
-            up_left = prior[idx - bpp] if idx >= bpp else 0
-            row[idx] = (value + _paeth(left, up, up_left)) & 0xFF
-        return
-    raise ValueError(f"unsupported PNG filter type: {filter_type}")
-
-
-def _paeth(left: int, up: int, up_left: int) -> int:
-    estimate = left + up - up_left
-    left_distance = abs(estimate - left)
-    up_distance = abs(estimate - up)
-    up_left_distance = abs(estimate - up_left)
-    if left_distance <= up_distance and left_distance <= up_left_distance:
-        return left
-    if up_distance <= up_left_distance:
-        return up
-    return up_left
+        stats[f"channel_{channel}_mean"] = float(total) / float(pixel_count)
+        stats[f"channel_{channel}_low_51_ratio"] = float(low_51[channel]) / float(pixel_count)
+    return coverage, stats
 
 
 def _accessor(document: dict[str, Any], accessor_index: Any) -> dict[str, Any] | None:
-    if not isinstance(accessor_index, int):
+    if isinstance(accessor_index, bool) or not isinstance(accessor_index, int):
         return None
     accessors = document.get("accessors", [])
     if accessor_index < 0 or accessor_index >= len(accessors):
@@ -539,12 +810,22 @@ def _write_visual_report_artifacts(
     candidate_path: Path,
     reference_path: Path,
     output_dir: Path,
+    candidate_base_color_png: bytes | None = None,
+    reference_base_color_png: bytes | None = None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     candidate_png = output_dir / "candidate_base_color.png"
     reference_png = output_dir / "reference_base_color.png"
-    candidate_png.write_bytes(glb_named_image_payload(candidate_path, "baseColorTexture"))
-    reference_png.write_bytes(glb_named_image_payload(reference_path, "baseColorTexture"))
+    candidate_png.write_bytes(
+        candidate_base_color_png
+        if candidate_base_color_png is not None
+        else glb_named_image_payload(candidate_path, "baseColorTexture")
+    )
+    reference_png.write_bytes(
+        reference_base_color_png
+        if reference_base_color_png is not None
+        else glb_named_image_payload(reference_path, "baseColorTexture")
+    )
     report_path = output_dir / "visual_parity.json"
     html_path = output_dir / "index.html"
     report["artifacts"] = {
@@ -653,22 +934,3 @@ def _image_size(image: dict[str, Any]) -> dict[str, int | None]:
         "width": coverage.get("width"),
         "height": coverage.get("height"),
     }
-
-
-def _image_summaries(document: dict[str, Any], bin_blob: bytes) -> list[dict[str, Any]]:
-    payload = GlbPayload(document=document, bin_blob=bin_blob)
-    images = []
-    for index, image in enumerate(document.get("images", [])):
-        summary: dict[str, Any] = {
-            "index": index,
-            "name": image.get("name"),
-            "mime_type": image.get("mimeType"),
-            "buffer_view": image.get("bufferView"),
-        }
-        if image.get("mimeType") == "image/png" and isinstance(image.get("bufferView"), int):
-            image_payload = glb_image_payload(payload, index)
-            coverage = png_coverage(image_payload)
-            summary["coverage"] = coverage.as_dict()
-            summary["stats"] = _png_stats(image_payload)
-        images.append(summary)
-    return images

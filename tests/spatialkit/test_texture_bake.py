@@ -1161,3 +1161,100 @@ def test_reference_telea_path_is_dependency_light() -> None:
     mask[0, 0] = 1
     out = telea_inpaint(image, mask, 3)
     assert out.dtype == np.uint8 and out.shape == image.shape
+
+
+def test_telea_postprocess_skips_all_zero_metallic_roughness_channel_0(monkeypatch) -> None:
+    import mlx_spatial.spatialkit.texture as texture_module
+
+    height, width = 16, 16
+    base = np.zeros((height, width, 4), dtype=np.uint8)
+    mr = np.zeros((height, width, 3), dtype=np.uint8)
+    status = np.zeros((height, width), dtype=np.uint8)
+    # Mark interior as exact_sampled (status 1) and border as inverse-coverage statuses (0, 2, 3).
+    status[4:12, 4:12] = 1
+    status[0:4, :] = 0
+    status[12:, :] = 2
+    status[4:12, :4] = 3
+    status[4:12, 12:] = 3
+
+    yy, xx = np.mgrid[0:height, 0:width]
+    base[4:12, 4:12, 0] = (40 + xx[4:12, 4:12] * 10).astype(np.uint8)
+    base[4:12, 4:12, 1] = (30 + yy[4:12, 4:12] * 12).astype(np.uint8)
+    base[4:12, 4:12, 2] = 180
+    base[4:12, 4:12, 3] = 255
+    # Channel 0 stays all-zero (glTF unused metallic-roughness R channel); G and B are non-zero.
+    mr[4:12, 4:12, 1] = (80 + xx[4:12, 4:12] * 8).astype(np.uint8)
+    mr[4:12, 4:12, 2] = (50 + yy[4:12, 4:12] * 9).astype(np.uint8)
+
+    base_snapshot = base.copy()
+    mr_snapshot = mr.copy()
+    calls: list[tuple[tuple[int, ...], int]] = []
+    real_telea = texture_module.telea_inpaint
+
+    def spy_telea(image: np.ndarray, mask: np.ndarray, radius: int = 3) -> np.ndarray:
+        calls.append((tuple(image.shape), int(radius)))
+        return real_telea(image, mask, radius)
+
+    monkeypatch.setattr(texture_module, "telea_inpaint", spy_telea)
+
+    out_base, out_mr, stats = texture_module._apply_reference_telea_postprocess(base, mr, status)
+
+    # 4 calls: base RGB (radius 3), base alpha (radius 1), MR G (radius 1), MR B (radius 1).
+    # All-zero MR channel 0 is skipped cleanly.
+    assert calls == [
+        ((height, width, 3), 3),
+        ((height, width), 1),
+        ((height, width), 1),
+        ((height, width), 1),
+    ]
+    assert np.array_equal(base, base_snapshot)
+    assert np.array_equal(mr, mr_snapshot)
+    assert not np.any(out_mr[:, :, 0])
+
+    mask = np.isin(status, (0, 2, 3)).astype(np.uint8)
+    assert np.array_equal(out_base[:, :, :3], real_telea(base[:, :, :3], mask, 3))
+    assert np.array_equal(out_base[:, :, 3], real_telea(base[:, :, 3], mask, 1))
+    assert np.array_equal(out_mr[:, :, 1], real_telea(mr[:, :, 1], mask, 1))
+    assert np.array_equal(out_mr[:, :, 2], real_telea(mr[:, :, 2], mask, 1))
+    assert stats["telea_mask_texel_count"] == int(mask.sum())
+
+    # In-place mode matches out-of-place bit-for-bit.
+    inplace_base = base.copy()
+    inplace_mr = mr.copy()
+    calls.clear()
+    in_out_base, in_out_mr, _ = texture_module._apply_reference_telea_postprocess(
+        inplace_base, inplace_mr, status, inplace=True
+    )
+    assert in_out_base is inplace_base
+    assert in_out_mr is inplace_mr
+    assert len(calls) == 4
+    assert np.array_equal(in_out_base, out_base)
+    assert np.array_equal(in_out_mr, out_mr)
+
+
+def test_telea_postprocess_inpaints_nonzero_metallic_roughness_channel_0(monkeypatch) -> None:
+    import mlx_spatial.spatialkit.texture as texture_module
+
+    height, width = 12, 12
+    base = np.zeros((height, width, 4), dtype=np.uint8)
+    mr = np.zeros((height, width, 3), dtype=np.uint8)
+    status = np.zeros((height, width), dtype=np.uint8)
+    status[3:9, 3:9] = 1
+    base[3:9, 3:9] = [100, 120, 140, 255]
+    mr[3:9, 3:9] = [64, 150, 200]
+
+    calls: list[tuple[tuple[int, ...], int]] = []
+    real_telea = texture_module.telea_inpaint
+
+    def spy_telea(image: np.ndarray, mask: np.ndarray, radius: int = 3) -> np.ndarray:
+        calls.append((tuple(image.shape), int(radius)))
+        return real_telea(image, mask, radius)
+
+    monkeypatch.setattr(texture_module, "telea_inpaint", spy_telea)
+
+    _, out_mr, _ = texture_module._apply_reference_telea_postprocess(base, mr, status)
+
+    assert len(calls) == 5
+    mask = (status == 0).astype(np.uint8)
+    assert np.array_equal(out_mr[:, :, 0], real_telea(mr[:, :, 0], mask, 1))
+    assert np.any(out_mr[:, :, 0][mask != 0])

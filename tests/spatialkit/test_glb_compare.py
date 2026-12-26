@@ -1,13 +1,27 @@
 from __future__ import annotations
 
 import struct
+import weakref
 import zlib
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from mlx_spatial.spatialkit import compare_textured_glbs, inspect_glb, make_face_atlas_uvs, png_coverage, textured_glb_payload
+import mlx_spatial.spatialkit.export as spatialkit_export
+import mlx_spatial.spatialkit.glb_compare as glb_compare
+import mlx_spatial.spatialkit.texture as spatialkit_texture
+from mlx_spatial.spatialkit import (
+    build_decoded_ovoxel_inputs,
+    compare_textured_glbs,
+    export_decoded_ovoxel_glb,
+    inspect_glb,
+    make_face_atlas_uvs,
+    metal_device_available,
+    png_coverage,
+    textured_glb_payload,
+)
+from mlx_spatial.spatialkit.glb_compare import inspect_glb_in_memory
 
 
 def test_png_coverage_supports_standard_row_filters() -> None:
@@ -126,6 +140,324 @@ def test_compare_textured_glbs_fails_dim_gray_glossy_render_texture(tmp_path: Pa
     assert report["checks"]["roughness_low_ratio"]["passed"] is False
     assert report["summary"]["roughness_mean_ratio"] == pytest.approx(32 / 255)
     assert report["summary"]["base_color_visible_grayish_ratio"] == pytest.approx(1.0)
+
+
+def test_png_coverage_rejects_malformed_png_payloads() -> None:
+    with pytest.raises(ValueError, match="PNG signature is invalid"):
+        png_coverage(b"not-a-png")
+
+    with pytest.raises(ValueError, match="PNG chunk header is truncated"):
+        png_coverage(b"\x89PNG\r\n\x1a\n\x00\x00")
+
+    with pytest.raises(ValueError, match="PNG chunk crc is truncated"):
+        png_coverage(b"\x89PNG\r\n\x1a\n" + struct.pack(">I4s", 13, b"IHDR") + b"\x00" * 13)
+
+    grayscale_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 0, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00\x00"))
+        + _chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError, match="only non-interlaced 8-bit RGB/RGBA PNGs are supported"):
+        png_coverage(grayscale_png)
+
+    with pytest.raises(ValueError, match="PNG IHDR is missing"):
+        png_coverage(b"\x89PNG\r\n\x1a\n" + _chunk(b"IEND", b""))
+
+    no_idat = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+        + _chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError, match="PNG IDAT is missing"):
+        png_coverage(no_idat)
+
+    corrupt_idat = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", b"not-valid-zlib")
+        + _chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError, match="failed to decode PNG payload"):
+        png_coverage(corrupt_idat)
+
+
+def test_inspect_glb_decodes_each_embedded_png_once(tmp_path: Path, monkeypatch) -> None:
+    path = _write_fixture_glb(tmp_path)
+    decode_calls = 0
+    real_decode = glb_compare._decode_png
+
+    def counting_decode(png: bytes | bytearray | memoryview) -> np.ndarray:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(png)
+
+    monkeypatch.setattr(glb_compare, "_decode_png", counting_decode)
+
+    summary = inspect_glb(path)
+
+    assert summary["image_count"] == 2
+    assert decode_calls == 2
+
+
+def test_compare_textured_glbs_reuses_parsed_pngs_without_rereading_glbs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    candidate = _write_fixture_glb(tmp_path / "candidate")
+    reference = _write_fixture_glb(tmp_path / "reference")
+    expected_candidate_png = glb_compare.glb_named_image_payload(candidate, "baseColorTexture")
+    expected_reference_png = glb_compare.glb_named_image_payload(reference, "baseColorTexture")
+
+    def fail_named_reread(*args, **kwargs):
+        raise AssertionError("compare_textured_glbs must not re-read GLBs to write preview PNGs")
+
+    monkeypatch.setattr(glb_compare, "glb_named_image_payload", fail_named_reread)
+    output_dir = tmp_path / "visual_parity"
+
+    report = compare_textured_glbs(candidate, reference, output_dir=output_dir)
+
+    assert report["summary"]["all_passed"] is True
+    assert (output_dir / "candidate_base_color.png").read_bytes() == expected_candidate_png
+    assert (output_dir / "reference_base_color.png").read_bytes() == expected_reference_png
+
+
+def test_inspect_glb_in_memory_matches_inspect_glb_without_bin_readback(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    base_color = np.zeros((32, 32, 4), dtype=np.uint8)
+    base_color[:8, :8] = [4, 4, 4, 255]  # visible dark & grayish
+    base_color[8:16, :16] = [100, 105, 110, 255]  # visible grayish
+    base_color[16:24, :24] = [220, 40, 10, 255]  # visible colorful
+    base_color[24:, :8] = [90, 80, 70, 0]  # non-zero RGB with alpha=0
+    metallic_roughness = np.zeros((32, 32, 3), dtype=np.uint8)
+    metallic_roughness[:16, :, 1] = 30
+    metallic_roughness[16:, :, 1] = 200
+    metallic_roughness[:, :, 2] = 128
+
+    path = _write_fixture_glb(tmp_path, base_color, metallic_roughness)
+    expected = inspect_glb(path)
+    raw = path.read_bytes()
+    header_plus_json_bytes = 20 + struct.unpack_from("<I", raw, 12)[0] + 8
+    assert header_plus_json_bytes < len(raw)
+
+    bytes_read = 0
+    real_open = Path.open
+
+    class _CountingReader:
+        def __init__(self, handle) -> None:
+            self._handle = handle
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal bytes_read
+            data = self._handle.read(size)
+            bytes_read += len(data)
+            return data
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            return self._handle.seek(offset, whence)
+
+        def tell(self) -> int:
+            return self._handle.tell()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._handle.__exit__(exc_type, exc, tb)
+
+    def tracking_open(self: Path, mode: str = "r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        if self == path and "r" in mode and "b" in mode:
+            return _CountingReader(handle)
+        return handle
+
+    def fail_decode(*args, **kwargs):
+        raise AssertionError("inspect_glb_in_memory must not decode PNGs")
+
+    monkeypatch.setattr(glb_compare, "_decode_png", fail_decode)
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    actual = inspect_glb_in_memory(
+        path,
+        base_color_rgba=base_color,
+        metallic_roughness=metallic_roughness,
+        glb_bytes=len(raw),
+    )
+
+    assert actual == expected
+    assert bytes_read == header_plus_json_bytes
+
+
+def test_validate_png_header_rejects_zero_dimensions_and_missing_iend() -> None:
+    zero_dim_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 0, 4, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(b"\x00"))
+        + _chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError, match="dimensions are invalid"):
+        png_coverage(zero_dim_png)
+
+    no_iend_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03\x04"))
+    )
+    with pytest.raises(ValueError, match="IEND is missing"):
+        png_coverage(no_iend_png)
+
+
+def test_export_decoded_ovoxel_glb_inspects_in_memory_without_bin_readback(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    if not metal_device_available():
+        pytest.skip("Metal device unavailable")
+    decoded = _tiny_decoded_ovoxel()
+    out_glb = tmp_path / "run" / "model.glb"
+
+    bytes_read_from_glb = 0
+    real_open = Path.open
+
+    class _CountingReader:
+        def __init__(self, handle) -> None:
+            self._handle = handle
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal bytes_read_from_glb
+            data = self._handle.read(size)
+            bytes_read_from_glb += len(data)
+            return data
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            return self._handle.seek(offset, whence)
+
+        def tell(self) -> int:
+            return self._handle.tell()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._handle.__exit__(exc_type, exc, tb)
+
+    def tracking_open(self: Path, mode: str = "r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        if self == out_glb and "r" in mode and "b" in mode:
+            return _CountingReader(handle)
+        return handle
+
+    real_decode = glb_compare._decode_png
+
+    def fail_decode(*args, **kwargs):
+        raise AssertionError("export_decoded_ovoxel_glb must not decode written PNGs during inspection")
+
+    monkeypatch.setattr(glb_compare, "_decode_png", fail_decode)
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    result = export_decoded_ovoxel_glb(
+        decoded,
+        out_glb,
+        texture_size=16,
+        target_faces=12,
+        grid_size=2,
+        min_component_faces=1,
+    )
+
+    monkeypatch.setattr(glb_compare, "_decode_png", real_decode)
+    monkeypatch.setattr(Path, "open", real_open)
+
+    raw = out_glb.read_bytes()
+    header_plus_json_bytes = 20 + struct.unpack_from("<I", raw, 12)[0] + 8
+    assert bytes_read_from_glb == header_plus_json_bytes
+    assert bytes_read_from_glb < len(raw)
+    assert result.diagnostics["stages"]["write_glb"]["inspection"] == inspect_glb(out_glb)
+    assert result.diagnostics["quality"]["glb_viewer_compatibility"]["all_passed"] is True
+
+
+def test_export_decoded_ovoxel_glb_releases_baked_arrays_before_visual_compare(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    if not metal_device_available():
+        pytest.skip("Metal device unavailable")
+    decoded = _tiny_decoded_ovoxel()
+    reference_glb = _write_fixture_glb(
+        tmp_path / "ref",
+        base_color=np.full((16, 16, 4), [128, 128, 128, 255], dtype=np.uint8),
+        metallic_roughness=np.full((16, 16, 3), [0, 128, 128], dtype=np.uint8),
+    )
+
+    baked_refs: list[weakref.ReferenceType] = []
+    real_bake = spatialkit_texture.bake_pbr_texture
+
+    def spy_bake(*args, **kwargs):
+        baked = real_bake(*args, **kwargs)
+        baked_refs.append(weakref.ref(baked))
+        return baked
+
+    real_resolve = spatialkit_export._resolve_ovoxel_export_settings
+
+    def fake_resolve(*args, **kwargs):
+        settings = real_resolve(*args, **kwargs)
+        settings["reference"] = {
+            "trace_path": str(reference_glb.with_name("trace.json")),
+            "model_glb_path": str(reference_glb),
+            "final_faces": 12,
+            "texture_size": 16,
+        }
+        return settings
+
+    baked_alive_in_compare: list[bool] = []
+    real_compare = spatialkit_export.compare_textured_glbs
+
+    def spy_compare(*args, **kwargs):
+        assert len(baked_refs) == 1
+        baked_alive_in_compare.append(baked_refs[0]() is not None)
+        return real_compare(*args, **kwargs)
+
+    monkeypatch.setattr(spatialkit_texture, "bake_pbr_texture", spy_bake)
+    monkeypatch.setattr(spatialkit_export, "_resolve_ovoxel_export_settings", fake_resolve)
+    monkeypatch.setattr(spatialkit_export, "compare_textured_glbs", spy_compare)
+
+    result = export_decoded_ovoxel_glb(
+        decoded,
+        tmp_path / "run" / "model.glb",
+        texture_size=16,
+        target_faces=12,
+        grid_size=2,
+        min_component_faces=1,
+    )
+
+    assert baked_alive_in_compare == [False]
+    assert "visual_comparison" in result.diagnostics
+    assert "surface_unfilled_texels" in result.diagnostics["visual_comparison"]["rendered_visual_checks"]
+
+
+def _tiny_decoded_ovoxel():
+    coords = np.array(
+        [[0, z, y, x] for z in (0, 1) for y in (0, 1) for x in (0, 1)],
+        dtype=np.int32,
+    )
+    fields = np.array(
+        [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0] for _ in range(8)],
+        dtype=np.float32,
+    )
+    attrs = np.full((8, 6), 0.5, dtype=np.float32)
+    return build_decoded_ovoxel_inputs(
+        coords,
+        fields,
+        coords,
+        attrs,
+        shape_metadata={"model_family": "pixal3d", "source_coordinate_system": "gltf-y-up"},
+        texture_metadata={"model_family": "pixal3d", "source_coordinate_system": "gltf-y-up"},
+        texture_spatial_shape=(2, 2, 2),
+        texture_batch_size=1,
+        texture_decode_resolution=2,
+        texture_voxel_size=0.5,
+    )
 
 
 def _write_fixture_glb(

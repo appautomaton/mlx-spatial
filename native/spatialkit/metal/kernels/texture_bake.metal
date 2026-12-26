@@ -23,6 +23,7 @@ struct BakeConfig {
   uint fallback_radius;
   uint uv_bin_cols;
   uint uv_bin_rows;
+  uint write_surface_positions;
 };
 
 static inline bool barycentric_uv(float2 p, float2 a, float2 b, float2 c, thread float3 &weights) {
@@ -216,9 +217,11 @@ kernel void mlx_spatialkit_bake_pbr_texture(
 
   if (face_index < 0) {
     coverage[texel] = 0;
-    surface_positions[texel * 3 + 0] = 0.0f;
-    surface_positions[texel * 3 + 1] = 0.0f;
-    surface_positions[texel * 3 + 2] = 0.0f;
+    if (config.write_surface_positions != 0u) {
+      surface_positions[texel * 3 + 0] = 0.0f;
+      surface_positions[texel * 3 + 1] = 0.0f;
+      surface_positions[texel * 3 + 2] = 0.0f;
+    }
     base_color_rgba[texel * 4 + 0] = 0;
     base_color_rgba[texel * 4 + 1] = 0;
     base_color_rgba[texel * 4 + 2] = 0;
@@ -237,9 +240,11 @@ kernel void mlx_spatialkit_bake_pbr_texture(
   float3 b = float3(vertices[ib * 3 + 0], vertices[ib * 3 + 1], vertices[ib * 3 + 2]);
   float3 c = float3(vertices[ic * 3 + 0], vertices[ic * 3 + 1], vertices[ic * 3 + 2]);
   float3 position = weights.x * a + weights.y * b + weights.z * c;
-  surface_positions[texel * 3 + 0] = position.x;
-  surface_positions[texel * 3 + 1] = position.y;
-  surface_positions[texel * 3 + 2] = position.z;
+  if (config.write_surface_positions != 0u) {
+    surface_positions[texel * 3 + 0] = position.x;
+    surface_positions[texel * 3 + 1] = position.y;
+    surface_positions[texel * 3 + 2] = position.z;
+  }
 
   int x = int(floor((position.x - config.origin_x) / config.voxel_size + 0.5f));
   int y = int(floor((position.y - config.origin_y) / config.voxel_size + 0.5f));

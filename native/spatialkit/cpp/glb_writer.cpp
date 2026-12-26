@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include <zlib.h>
+
 #include "mesh_common.hpp"
 
 namespace nb = nanobind;
@@ -31,13 +33,7 @@ constexpr int64_t kMaxTextureDimension = 8192;
 constexpr uint64_t kMaxTexturePixels = static_cast<uint64_t>(kMaxTextureDimension) * kMaxTextureDimension;
 constexpr uint64_t kMaxTextureBytes = 512ull * 1024ull * 1024ull;
 constexpr uint32_t kMaxUint16Index = std::numeric_limits<uint16_t>::max();
-
-struct TextureImage {
-  int64_t height;
-  int64_t width;
-  int64_t channels;
-  std::vector<uint8_t> pixels;
-};
+constexpr int kPngCompressionLevel = 3;
 
 struct BufferView {
   uint32_t offset;
@@ -89,6 +85,13 @@ void append_u16_le(std::vector<uint8_t> &out, uint16_t value) {
   out.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
 }
 
+void write_u32_le(uint8_t *dst, uint32_t value) {
+  dst[0] = static_cast<uint8_t>(value & 0xff);
+  dst[1] = static_cast<uint8_t>((value >> 8) & 0xff);
+  dst[2] = static_cast<uint8_t>((value >> 16) & 0xff);
+  dst[3] = static_cast<uint8_t>((value >> 24) & 0xff);
+}
+
 void append_u32_le(std::vector<uint8_t> &out, uint32_t value) {
   out.push_back(static_cast<uint8_t>(value & 0xff));
   out.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
@@ -133,24 +136,15 @@ void pad4(std::vector<uint8_t> &out, uint8_t value) {
 }
 
 uint32_t crc32_png(const uint8_t *data, size_t length) {
-  uint32_t crc = 0xffffffffu;
-  for (size_t i = 0; i < length; ++i) {
-    crc ^= data[i];
-    for (int bit = 0; bit < 8; ++bit) {
-      crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-    }
+  uLong crc = ::crc32(0L, Z_NULL, 0);
+  size_t offset = 0;
+  constexpr size_t kMaxStep = 1u << 30;
+  while (offset < length) {
+    const uInt step = static_cast<uInt>(std::min(kMaxStep, length - offset));
+    crc = ::crc32(crc, reinterpret_cast<const Bytef *>(data + offset), step);
+    offset += step;
   }
-  return crc ^ 0xffffffffu;
-}
-
-uint32_t adler32(const std::vector<uint8_t> &data) {
-  uint32_t a = 1;
-  uint32_t b = 0;
-  for (uint8_t byte : data) {
-    a = (a + byte) % 65521u;
-    b = (b + a) % 65521u;
-  }
-  return (b << 16) | a;
+  return static_cast<uint32_t>(crc);
 }
 
 void append_png_chunk(std::vector<uint8_t> &out, const char type[4], const std::vector<uint8_t> &data) {
@@ -161,60 +155,21 @@ void append_png_chunk(std::vector<uint8_t> &out, const char type[4], const std::
   append_u32_be(out, crc32_png(out.data() + crc_start, out.size() - crc_start));
 }
 
-std::vector<uint8_t> zlib_store(const std::vector<uint8_t> &raw) {
-  const uint64_t max_encoded_size = static_cast<uint64_t>(raw.size()) + raw.size() / 65535 + 16;
-  checked_u32(max_encoded_size, "PNG IDAT");
-  std::vector<uint8_t> out;
-  out.reserve(raw.size() + raw.size() / 65535 + 16);
-  out.push_back(0x78);
-  out.push_back(0x01);
-  size_t offset = 0;
-  while (offset < raw.size()) {
-    const size_t block_length = std::min<size_t>(65535, raw.size() - offset);
-    const bool final_block = offset + block_length == raw.size();
-    out.push_back(final_block ? 0x01 : 0x00);
-    append_u16_le(out, static_cast<uint16_t>(block_length));
-    append_u16_le(out, static_cast<uint16_t>(~static_cast<uint16_t>(block_length)));
-    out.insert(out.end(), raw.begin() + static_cast<std::ptrdiff_t>(offset),
-               raw.begin() + static_cast<std::ptrdiff_t>(offset + block_length));
-    offset += block_length;
-  }
-  append_u32_be(out, adler32(raw));
-  return out;
-}
+struct DeflateStreamGuard {
+  z_stream stream{};
+  bool initialized = false;
 
-std::vector<uint8_t> png_payload(const TextureImage &image) {
-  const bool rgba = image.channels == 4;
-  const uint8_t color_type = rgba ? 6 : 2;
-  const uint64_t row_bytes64 =
-      checked_mul(static_cast<uint64_t>(image.width), static_cast<uint64_t>(image.channels), "PNG row");
-  checked_u32(row_bytes64, "PNG row");
-  const size_t row_bytes = static_cast<size_t>(row_bytes64);
-  const uint64_t filtered_size =
-      checked_mul(row_bytes64 + 1, static_cast<uint64_t>(image.height), "PNG filtered texture");
-  checked_u32(filtered_size + filtered_size / 65535 + 16, "PNG encoded texture");
-  std::vector<uint8_t> filtered;
-  filtered.reserve(static_cast<size_t>(filtered_size));
-  for (int64_t row = 0; row < image.height; ++row) {
-    filtered.push_back(0);
-    const size_t start = static_cast<size_t>(row) * row_bytes;
-    filtered.insert(filtered.end(), image.pixels.begin() + static_cast<std::ptrdiff_t>(start),
-                    image.pixels.begin() + static_cast<std::ptrdiff_t>(start + row_bytes));
+  ~DeflateStreamGuard() {
+    if (initialized) {
+      ::deflateEnd(&stream);
+    }
   }
+};
 
-  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-  std::vector<uint8_t> ihdr;
-  append_u32_be(ihdr, checked_u32(static_cast<uint64_t>(image.width), "PNG width"));
-  append_u32_be(ihdr, checked_u32(static_cast<uint64_t>(image.height), "PNG height"));
-  ihdr.push_back(8);
-  ihdr.push_back(color_type);
-  ihdr.push_back(0);
-  ihdr.push_back(0);
-  ihdr.push_back(0);
-  append_png_chunk(png, "IHDR", ihdr);
-  append_png_chunk(png, "IDAT", zlib_store(filtered));
-  append_png_chunk(png, "IEND", {});
-  return png;
+template <typename Container>
+void release_container(Container &container) {
+  container.clear();
+  Container().swap(container);
 }
 
 std::string json_escape(const std::string &value) {
@@ -270,7 +225,7 @@ std::string float_array_json(const std::array<float, 3> &values, size_t count) {
   return out.str();
 }
 
-TextureImage load_texture_image(nb::object image_object, const char *name, int64_t channels) {
+std::vector<uint8_t> encode_texture_png(nb::object image_object, const char *name, int64_t channels) {
   const auto ndim = nb::cast<int64_t>(nb::getattr(image_object, "ndim"));
   if (ndim != 3) {
     std::ostringstream message;
@@ -313,23 +268,137 @@ TextureImage load_texture_image(nb::object image_object, const char *name, int64
     throw nb::value_error(message.str().c_str());
   }
 
+  const uint64_t row_bytes64 =
+      checked_mul(static_cast<uint64_t>(width), static_cast<uint64_t>(channels), "PNG row");
+  checked_u32(row_bytes64, "PNG row");
+  const size_t row_bytes = static_cast<size_t>(row_bytes64);
+  const size_t bpp = static_cast<size_t>(channels);
+
   mesh_common::BufferView image_buffer(image_object.ptr(), name);
   const Py_buffer &view = image_buffer.get();
   const auto *base = static_cast<const char *>(view.buf);
   const Py_ssize_t row_stride = view.strides != nullptr ? view.strides[0] : view.itemsize * width * channels;
   const Py_ssize_t col_stride = view.strides != nullptr ? view.strides[1] : view.itemsize * channels;
   const Py_ssize_t channel_stride = view.strides != nullptr ? view.strides[2] : view.itemsize;
-  TextureImage image{height, width, channels, {}};
-  image.pixels.reserve(static_cast<size_t>(byte_count));
+  const bool row_contiguous =
+      (col_stride == static_cast<Py_ssize_t>(channels)) && (channel_stride == 1);
+
+  std::vector<uint8_t> png;
+  png.reserve(std::min<size_t>(static_cast<size_t>(byte_count) / 4 + 128, 8ull * 1024ull * 1024ull));
+  static constexpr uint8_t kPngSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  png.insert(png.end(), kPngSignature, kPngSignature + sizeof(kPngSignature));
+
+  const uint8_t color_type = channels == 4 ? 6 : 2;
+  std::vector<uint8_t> ihdr;
+  ihdr.reserve(13);
+  append_u32_be(ihdr, checked_u32(static_cast<uint64_t>(width), "PNG width"));
+  append_u32_be(ihdr, checked_u32(static_cast<uint64_t>(height), "PNG height"));
+  ihdr.push_back(8);
+  ihdr.push_back(color_type);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  append_png_chunk(png, "IHDR", ihdr);
+
+  const size_t idat_len_offset = png.size();
+  append_u32_be(png, 0);
+  const size_t idat_crc_start = png.size();
+  static constexpr char kIdatType[4] = {'I', 'D', 'A', 'T'};
+  png.insert(png.end(), kIdatType, kIdatType + 4);
+  const size_t idat_data_start = png.size();
+
+  DeflateStreamGuard guard;
+  const int init_ret = ::deflateInit2(
+      &guard.stream,
+      kPngCompressionLevel,
+      Z_DEFLATED,
+      MAX_WBITS,
+      8,
+      Z_DEFAULT_STRATEGY);
+  if (init_ret != Z_OK) {
+    throw std::runtime_error("zlib deflateInit2 failed while encoding PNG");
+  }
+  guard.initialized = true;
+
+  std::vector<uint8_t> filtered_row(row_bytes + 1);
+  std::vector<uint8_t> scratch_row;
+  if (!row_contiguous) {
+    scratch_row.resize(row_bytes);
+  }
+  std::vector<uint8_t> out_chunk(65536);
+
   for (int64_t row = 0; row < height; ++row) {
-    for (int64_t col = 0; col < width; ++col) {
-      for (int64_t channel = 0; channel < channels; ++channel) {
-        image.pixels.push_back(static_cast<uint8_t>(
-            *(base + row * row_stride + col * col_stride + channel * channel_stride)));
+    const uint8_t *raw_row = nullptr;
+    if (row_contiguous) {
+      raw_row = reinterpret_cast<const uint8_t *>(base + row * row_stride);
+    } else {
+      size_t dst = 0;
+      const char *row_base = base + row * row_stride;
+      for (int64_t col = 0; col < width; ++col) {
+        const char *pixel_base = row_base + col * col_stride;
+        for (int64_t channel = 0; channel < channels; ++channel) {
+          scratch_row[dst++] = static_cast<uint8_t>(
+              static_cast<unsigned char>(*(pixel_base + channel * channel_stride)));
+        }
+      }
+      raw_row = scratch_row.data();
+    }
+
+    // PNG Sub row filter (filter type 1): Sub(x) = (Raw(x) - Raw(x - bpp)) mod 256.
+    filtered_row[0] = 1;
+    for (size_t i = 0; i < bpp; ++i) {
+      filtered_row[1 + i] = raw_row[i];
+    }
+    for (size_t i = bpp; i < row_bytes; ++i) {
+      filtered_row[1 + i] = static_cast<uint8_t>(raw_row[i] - raw_row[i - bpp]);
+    }
+
+    guard.stream.next_in = reinterpret_cast<Bytef *>(filtered_row.data());
+    guard.stream.avail_in = static_cast<uInt>(filtered_row.size());
+    const bool is_last_row = (row + 1 == height);
+    if (!is_last_row) {
+      do {
+        guard.stream.next_out = reinterpret_cast<Bytef *>(out_chunk.data());
+        guard.stream.avail_out = static_cast<uInt>(out_chunk.size());
+        const int ret = ::deflate(&guard.stream, Z_NO_FLUSH);
+        if (ret == Z_BUF_ERROR && guard.stream.avail_in == 0) {
+          break;
+        }
+        if (ret != Z_OK) {
+          throw std::runtime_error("zlib deflate failed while encoding PNG");
+        }
+        const size_t produced = out_chunk.size() - static_cast<size_t>(guard.stream.avail_out);
+        if (produced > 0) {
+          png.insert(png.end(), out_chunk.data(), out_chunk.data() + produced);
+        }
+      } while (guard.stream.avail_out == 0 || guard.stream.avail_in > 0);
+    } else {
+      while (true) {
+        guard.stream.next_out = reinterpret_cast<Bytef *>(out_chunk.data());
+        guard.stream.avail_out = static_cast<uInt>(out_chunk.size());
+        const int ret = ::deflate(&guard.stream, Z_FINISH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+          throw std::runtime_error("zlib deflate finish failed while encoding PNG");
+        }
+        const size_t produced = out_chunk.size() - static_cast<size_t>(guard.stream.avail_out);
+        if (produced > 0) {
+          png.insert(png.end(), out_chunk.data(), out_chunk.data() + produced);
+        }
+        if (ret == Z_STREAM_END) {
+          break;
+        }
       }
     }
   }
-  return image;
+
+  const uint32_t idat_length = checked_u32(png.size() - idat_data_start, "PNG IDAT");
+  png[idat_len_offset + 0] = static_cast<uint8_t>((idat_length >> 24) & 0xff);
+  png[idat_len_offset + 1] = static_cast<uint8_t>((idat_length >> 16) & 0xff);
+  png[idat_len_offset + 2] = static_cast<uint8_t>((idat_length >> 8) & 0xff);
+  png[idat_len_offset + 3] = static_cast<uint8_t>(idat_length & 0xff);
+  append_u32_be(png, crc32_png(png.data() + idat_crc_start, png.size() - idat_crc_start));
+  append_png_chunk(png, "IEND", {});
+  return png;
 }
 
 std::vector<std::array<float, 2>> load_uvs(nb::object uvs_object, int64_t vertex_count) {
@@ -493,34 +562,58 @@ std::vector<std::array<float, 3>> compute_vertex_normals(const mesh_common::Mesh
   return normals;
 }
 
-std::vector<uint8_t> vec3_payload(const std::vector<std::array<float, 3>> &values) {
-  std::vector<uint8_t> payload;
-  payload.reserve(values.size() * 12);
+uint32_t add_vec3_buffer_view(
+    std::vector<uint8_t> &bin_blob,
+    std::vector<BufferView> &views,
+    const std::vector<std::array<float, 3>> &values,
+    int target) {
+  pad4(bin_blob, 0);
+  const uint64_t byte_length = checked_mul(static_cast<uint64_t>(values.size()), 12ull, "GLB vec3 view");
+  const uint32_t offset = checked_u32(bin_blob.size(), "GLB buffer view offset");
+  const uint32_t length = checked_u32(byte_length, "GLB buffer view");
+  checked_u32(static_cast<uint64_t>(offset) + length, "GLB buffer view end offset");
   for (const auto &value : values) {
-    append_float32_le(payload, value[0]);
-    append_float32_le(payload, value[1]);
-    append_float32_le(payload, value[2]);
+    append_float32_le(bin_blob, value[0]);
+    append_float32_le(bin_blob, value[1]);
+    append_float32_le(bin_blob, value[2]);
   }
-  return payload;
+  views.push_back(BufferView{offset, length, target});
+  return static_cast<uint32_t>(views.size() - 1);
 }
 
-std::vector<uint8_t> vec2_payload(const std::vector<std::array<float, 2>> &values) {
-  std::vector<uint8_t> payload;
-  payload.reserve(values.size() * 8);
+uint32_t add_vec2_buffer_view(
+    std::vector<uint8_t> &bin_blob,
+    std::vector<BufferView> &views,
+    const std::vector<std::array<float, 2>> &values,
+    int target) {
+  pad4(bin_blob, 0);
+  const uint64_t byte_length = checked_mul(static_cast<uint64_t>(values.size()), 8ull, "GLB vec2 view");
+  const uint32_t offset = checked_u32(bin_blob.size(), "GLB buffer view offset");
+  const uint32_t length = checked_u32(byte_length, "GLB buffer view");
+  checked_u32(static_cast<uint64_t>(offset) + length, "GLB buffer view end offset");
   for (const auto &value : values) {
-    append_float32_le(payload, value[0]);
-    append_float32_le(payload, value[1]);
+    append_float32_le(bin_blob, value[0]);
+    append_float32_le(bin_blob, value[1]);
   }
-  return payload;
+  views.push_back(BufferView{offset, length, target});
+  return static_cast<uint32_t>(views.size() - 1);
 }
 
-std::vector<uint8_t> uint16_payload(const std::vector<uint16_t> &values) {
-  std::vector<uint8_t> payload;
-  payload.reserve(values.size() * 2);
+uint32_t add_uint16_buffer_view(
+    std::vector<uint8_t> &bin_blob,
+    std::vector<BufferView> &views,
+    const std::vector<uint16_t> &values,
+    int target) {
+  pad4(bin_blob, 0);
+  const uint64_t byte_length = checked_mul(static_cast<uint64_t>(values.size()), 2ull, "GLB uint16 view");
+  const uint32_t offset = checked_u32(bin_blob.size(), "GLB buffer view offset");
+  const uint32_t length = checked_u32(byte_length, "GLB buffer view");
+  checked_u32(static_cast<uint64_t>(offset) + length, "GLB buffer view end offset");
   for (uint16_t value : values) {
-    append_u16_le(payload, value);
+    append_u16_le(bin_blob, value);
   }
-  return payload;
+  views.push_back(BufferView{offset, length, target});
+  return static_cast<uint32_t>(views.size() - 1);
 }
 
 uint32_t add_buffer_view(
@@ -555,10 +648,6 @@ std::string buffer_views_json(const std::vector<BufferView> &views) {
   }
   out << "]";
   return out.str();
-}
-
-std::vector<uint8_t> bytes_from_string(const std::string &value) {
-  return {value.begin(), value.end()};
 }
 
 }  // namespace
@@ -1455,12 +1544,30 @@ nb::bytes textured_glb_payload(
   if (mesh.faces.empty()) {
     throw nb::value_error("GLB faces must not be empty");
   }
-  const std::vector<std::array<float, 2>> uvs = load_uvs(uvs_object, static_cast<int64_t>(mesh.vertices.size()));
-  const TextureImage base_color = load_texture_image(base_color_object, "base color texture", 4);
-  const TextureImage metallic_roughness = load_texture_image(metallic_roughness_object, "metallic-roughness texture", 3);
-  const std::vector<std::array<float, 3>> normals = compute_vertex_normals(mesh);
+  std::vector<std::array<float, 2>> uvs = load_uvs(uvs_object, static_cast<int64_t>(mesh.vertices.size()));
+  std::vector<uint8_t> base_color_png = encode_texture_png(base_color_object, "base color texture", 4);
+  std::vector<uint8_t> metallic_roughness_png =
+      encode_texture_png(metallic_roughness_object, "metallic-roughness texture", 3);
+  std::vector<std::array<float, 3>> normals = compute_vertex_normals(mesh);
+
+  auto aligned4 = [](uint64_t value) -> uint64_t {
+    return (value + 3ull) & ~3ull;
+  };
+  const uint64_t est_primitives =
+      (static_cast<uint64_t>(mesh.vertices.size()) / (static_cast<uint64_t>(kMaxUint16Index) + 1ull)) + 1ull;
+  const uint64_t est_mesh_bytes =
+      static_cast<uint64_t>(mesh.vertices.size()) * 32ull +
+      static_cast<uint64_t>(mesh.faces.size()) * 6ull +
+      est_primitives * 16ull;
+  const uint64_t est_bin_bytes =
+      aligned4(est_mesh_bytes) +
+      aligned4(static_cast<uint64_t>(base_color_png.size())) +
+      aligned4(static_cast<uint64_t>(metallic_roughness_png.size()));
 
   std::vector<uint8_t> bin_blob;
+  if (est_bin_bytes <= std::numeric_limits<uint32_t>::max()) {
+    bin_blob.reserve(static_cast<size_t>(est_bin_bytes));
+  }
   std::vector<BufferView> views;
   std::vector<std::string> accessor_jsons;
   std::vector<std::string> primitive_jsons;
@@ -1480,10 +1587,10 @@ nb::bytes textured_glb_payload(
     if (local_indices.empty()) {
       return;
     }
-    const uint32_t position_view = add_buffer_view(bin_blob, views, vec3_payload(local_positions), kArrayBufferTarget);
-    const uint32_t normal_view = add_buffer_view(bin_blob, views, vec3_payload(local_normals), kArrayBufferTarget);
-    const uint32_t uv_view = add_buffer_view(bin_blob, views, vec2_payload(local_uvs), kArrayBufferTarget);
-    const uint32_t index_view = add_buffer_view(bin_blob, views, uint16_payload(local_indices), kElementArrayBufferTarget);
+    const uint32_t position_view = add_vec3_buffer_view(bin_blob, views, local_positions, kArrayBufferTarget);
+    const uint32_t normal_view = add_vec3_buffer_view(bin_blob, views, local_normals, kArrayBufferTarget);
+    const uint32_t uv_view = add_vec2_buffer_view(bin_blob, views, local_uvs, kArrayBufferTarget);
+    const uint32_t index_view = add_uint16_buffer_view(bin_blob, views, local_indices, kElementArrayBufferTarget);
 
     const auto position_min = vertex_min(local_positions);
     const auto position_max = vertex_max(local_positions);
@@ -1564,8 +1671,27 @@ nb::bytes textured_glb_payload(
   }
   flush_primitive();
 
-  const uint32_t base_color_view = add_buffer_view(bin_blob, views, png_payload(base_color));
-  const uint32_t metallic_roughness_view = add_buffer_view(bin_blob, views, png_payload(metallic_roughness));
+  release_container(local_positions);
+  release_container(local_normals);
+  release_container(local_uvs);
+  release_container(local_indices);
+  release_container(local_vertex_map);
+  release_container(mesh.vertices);
+  release_container(mesh.faces);
+  release_container(normals);
+  release_container(uvs);
+
+  const uint64_t exact_bin_size =
+      aligned4(static_cast<uint64_t>(bin_blob.size())) +
+      aligned4(static_cast<uint64_t>(base_color_png.size())) +
+      aligned4(static_cast<uint64_t>(metallic_roughness_png.size()));
+  checked_u32(exact_bin_size, "GLB BIN chunk");
+  bin_blob.reserve(static_cast<size_t>(exact_bin_size));
+
+  const uint32_t base_color_view = add_buffer_view(bin_blob, views, base_color_png);
+  release_container(base_color_png);
+  const uint32_t metallic_roughness_view = add_buffer_view(bin_blob, views, metallic_roughness_png);
+  release_container(metallic_roughness_png);
   pad4(bin_blob, 0);
 
   std::ostringstream json;
@@ -1601,23 +1727,59 @@ nb::bytes textured_glb_payload(
   }
   json << "]}";
 
-  std::vector<uint8_t> json_payload = bytes_from_string(json.str());
-  pad4(json_payload, static_cast<uint8_t>(' '));
+  const std::string json_str = json.str();
+  const size_t json_padding = (4 - (json_str.size() % 4)) % 4;
+  const uint32_t json_chunk_length =
+      checked_u32(static_cast<uint64_t>(json_str.size()) + static_cast<uint64_t>(json_padding), "GLB JSON chunk");
+  const uint32_t bin_chunk_length = checked_u32(static_cast<uint64_t>(bin_blob.size()), "GLB BIN chunk");
   const uint64_t total_length64 =
-      12ull + 8ull + static_cast<uint64_t>(json_payload.size()) + 8ull + static_cast<uint64_t>(bin_blob.size());
+      12ull + 8ull + static_cast<uint64_t>(json_chunk_length) + 8ull + static_cast<uint64_t>(bin_chunk_length);
   const uint32_t total_length = checked_u32(total_length64, "GLB total length");
-  std::vector<uint8_t> payload;
-  payload.reserve(total_length);
-  append_u32_le(payload, kGlbMagic);
-  append_u32_le(payload, 2);
-  append_u32_le(payload, total_length);
-  append_u32_le(payload, checked_u32(json_payload.size(), "GLB JSON chunk"));
-  payload.insert(payload.end(), {'J', 'S', 'O', 'N'});
-  payload.insert(payload.end(), json_payload.begin(), json_payload.end());
-  append_u32_le(payload, checked_u32(bin_blob.size(), "GLB BIN chunk"));
-  payload.insert(payload.end(), {'B', 'I', 'N', '\0'});
-  payload.insert(payload.end(), bin_blob.begin(), bin_blob.end());
-  return nb::bytes(reinterpret_cast<const char *>(payload.data()), payload.size());
+
+  // Allocate Python bytes directly (PyBytes_FromStringAndSize + PyBytes_AsString
+  // are part of the Python Stable ABI) to avoid an extra full-payload copy.
+  PyObject *py_bytes = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(total_length));
+  if (py_bytes == nullptr) {
+    throw nb::python_error();
+  }
+  nb::bytes result = nb::steal<nb::bytes>(py_bytes);
+  char *out_buf = PyBytes_AsString(py_bytes);
+  if (out_buf == nullptr) {
+    throw nb::python_error();
+  }
+  auto *cursor = reinterpret_cast<uint8_t *>(out_buf);
+  write_u32_le(cursor, kGlbMagic);
+  cursor += 4;
+  write_u32_le(cursor, 2u);
+  cursor += 4;
+  write_u32_le(cursor, total_length);
+  cursor += 4;
+
+  write_u32_le(cursor, json_chunk_length);
+  cursor += 4;
+  static constexpr char kJsonChunkType[4] = {'J', 'S', 'O', 'N'};
+  std::memcpy(cursor, kJsonChunkType, 4);
+  cursor += 4;
+  if (!json_str.empty()) {
+    std::memcpy(cursor, json_str.data(), json_str.size());
+    cursor += json_str.size();
+  }
+  if (json_padding > 0) {
+    std::memset(cursor, ' ', json_padding);
+    cursor += json_padding;
+  }
+
+  write_u32_le(cursor, bin_chunk_length);
+  cursor += 4;
+  static constexpr char kBinChunkType[4] = {'B', 'I', 'N', '\0'};
+  std::memcpy(cursor, kBinChunkType, 4);
+  cursor += 4;
+  if (!bin_blob.empty()) {
+    std::memcpy(cursor, bin_blob.data(), bin_blob.size());
+    cursor += bin_blob.size();
+  }
+  release_container(bin_blob);
+  return result;
 }
 
 }  // namespace mlx_spatialkit

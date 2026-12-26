@@ -9,10 +9,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -55,7 +57,63 @@ struct BakeConfig {
   uint32_t fallback_radius;
   uint32_t uv_bin_cols;
   uint32_t uv_bin_rows;
+  uint32_t write_surface_positions;
 };
+
+static_assert(offsetof(BakeConfig, write_surface_positions) == 96,
+              "BakeConfig::write_surface_positions offset must match Metal layout");
+static_assert(sizeof(BakeConfig) == 104,
+              "BakeConfig size must match Metal layout");
+
+#if __has_feature(objc_arc)
+#define MLX_SPATIALKIT_OBJC_RELEASE(obj) ((void)(obj))
+#else
+#define MLX_SPATIALKIT_OBJC_RELEASE(obj) [(obj) release]
+#endif
+
+template <typename T>
+class ScopedObjcRef {
+ public:
+  ScopedObjcRef() = default;
+  explicit ScopedObjcRef(T obj) : obj_(obj) {}
+  ~ScopedObjcRef() { reset(); }
+  ScopedObjcRef(const ScopedObjcRef &) = delete;
+  ScopedObjcRef &operator=(const ScopedObjcRef &) = delete;
+  ScopedObjcRef(ScopedObjcRef &&other) noexcept : obj_(other.obj_) { other.obj_ = nil; }
+  ScopedObjcRef &operator=(ScopedObjcRef &&other) noexcept {
+    if (this != &other) {
+      reset();
+      obj_ = other.obj_;
+      other.obj_ = nil;
+    }
+    return *this;
+  }
+
+  T get() const { return obj_; }
+  explicit operator bool() const { return obj_ != nil; }
+
+  T release_ownership() {
+    T out = obj_;
+    obj_ = nil;
+    return out;
+  }
+
+  void reset(T obj = nil) {
+    if (obj_ != nil) {
+      MLX_SPATIALKIT_OBJC_RELEASE(obj_);
+    }
+    obj_ = obj;
+  }
+
+ private:
+  T obj_ = nil;
+};
+
+template <typename T>
+void release_vec(std::vector<T> &vec) {
+  vec.clear();
+  std::vector<T>().swap(vec);
+}
 
 struct VoxelRecord {
   uint64_t key;
@@ -104,12 +162,12 @@ NSString *texture_bake_resource_path(NSString *resource_name) {
   return [[module_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:resource_name];
 }
 
-id<MTLLibrary> load_texture_bake_library(id<MTLDevice> device) {
+ScopedObjcRef<id<MTLLibrary>> load_texture_bake_library(id<MTLDevice> device) {
   NSError *error = nil;
   NSString *metallib_path = texture_bake_resource_path(@"texture_bake.metallib");
   if ([[NSFileManager defaultManager] fileExistsAtPath:metallib_path]) {
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:metallib_path] error:&error];
-    if (library != nil) {
+    ScopedObjcRef<id<MTLLibrary>> library([device newLibraryWithURL:[NSURL fileURLWithPath:metallib_path] error:&error]);
+    if (library) {
       return library;
     }
   }
@@ -121,11 +179,77 @@ id<MTLLibrary> load_texture_bake_library(id<MTLDevice> device) {
     throw metal_error("failed to load mlx-spatial texture_bake.metal source", error);
   }
   error = nil;
-  id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
-  if (library == nil) {
+  ScopedObjcRef<id<MTLLibrary>> library([device newLibraryWithSource:source options:nil error:&error]);
+  if (!library) {
     throw metal_error("failed to compile mlx-spatial texture_bake.metal source", error);
   }
   return library;
+}
+
+struct MetalBakeRuntime {
+  id<MTLDevice> device = nil;
+  id<MTLLibrary> library = nil;
+  id<MTLComputePipelineState> pipeline = nil;
+  id<MTLCommandQueue> queue = nil;
+};
+
+struct CachedMetalDevice {
+  id<MTLDevice> device = nil;
+};
+
+id<MTLDevice> cached_default_metal_device() {
+  static std::mutex device_mutex;
+  static auto &cached = *new CachedMetalDevice();
+  std::lock_guard<std::mutex> lock(device_mutex);
+  if (cached.device == nil) {
+    @autoreleasepool {
+      // MTLCreateSystemDefaultDevice returns a +1 retained object under MRC
+      // (strong under ARC). Keep it for process lifetime without caching nil so
+      // transient device unavailability can recover.
+      cached.device = MTLCreateSystemDefaultDevice();
+    }
+  }
+  return cached.device;
+}
+
+MetalBakeRuntime get_metal_bake_runtime() {
+  static std::mutex runtime_mutex;
+  static auto &cached_runtime = *new MetalBakeRuntime();
+  static bool initialized = false;
+  std::lock_guard<std::mutex> lock(runtime_mutex);
+  if (initialized) {
+    return cached_runtime;
+  }
+
+  @autoreleasepool {
+    id<MTLDevice> device = cached_default_metal_device();
+    if (device == nil) {
+      throw std::runtime_error("Metal device unavailable for mlx-spatial SpatialKit texture bake");
+    }
+
+    ScopedObjcRef<id<MTLLibrary>> library = load_texture_bake_library(device);
+    ScopedObjcRef<id<MTLFunction>> function([library.get() newFunctionWithName:@"mlx_spatialkit_bake_pbr_texture"]);
+    if (!function) {
+      throw std::runtime_error("failed to load mlx_spatialkit_bake_pbr_texture Metal function");
+    }
+    NSError *error = nil;
+    ScopedObjcRef<id<MTLComputePipelineState>> pipeline(
+        [device newComputePipelineStateWithFunction:function.get() error:&error]);
+    if (!pipeline) {
+      throw metal_error("failed to create mlx-spatial SpatialKit texture bake Metal pipeline", error);
+    }
+    ScopedObjcRef<id<MTLCommandQueue>> queue([device newCommandQueue]);
+    if (!queue) {
+      throw std::runtime_error("failed to create mlx-spatial SpatialKit Metal command queue");
+    }
+
+    cached_runtime.device = device;
+    cached_runtime.library = library.release_ownership();
+    cached_runtime.pipeline = pipeline.release_ownership();
+    cached_runtime.queue = queue.release_ownership();
+    initialized = true;
+    return cached_runtime;
+  }
 }
 
 std::runtime_error metal_error(const std::string &message, NSError *error) {
@@ -912,22 +1036,24 @@ ReferenceSampleStats apply_reference_projection_and_trilinear_sampling(
   return stats;
 }
 
-id<MTLBuffer> make_buffer(id<MTLDevice> device, const void *data, size_t bytes, NSString *label) {
-  id<MTLBuffer> buffer = [device newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
-  if (buffer == nil) {
+ScopedObjcRef<id<MTLBuffer>> make_buffer(id<MTLDevice> device, const void *data, size_t bytes, NSString *label) {
+  ScopedObjcRef<id<MTLBuffer>> buffer(
+      [device newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared]);
+  if (!buffer) {
     throw std::runtime_error("Metal buffer allocation failed for " + std::string([label UTF8String]));
   }
-  [buffer setLabel:label];
+  [buffer.get() setLabel:label];
   return buffer;
 }
 
-id<MTLBuffer> make_output_buffer(id<MTLDevice> device, size_t bytes, NSString *label) {
-  id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-  if (buffer == nil) {
+ScopedObjcRef<id<MTLBuffer>> make_output_buffer(id<MTLDevice> device, size_t bytes, NSString *label) {
+  ScopedObjcRef<id<MTLBuffer>> buffer(
+      [device newBufferWithLength:bytes options:MTLResourceStorageModeShared]);
+  if (!buffer) {
     throw std::runtime_error("Metal output buffer allocation failed for " + std::string([label UTF8String]));
   }
-  std::memset([buffer contents], 0, bytes);
-  [buffer setLabel:label];
+  std::memset([buffer.get() contents], 0, bytes);
+  [buffer.get() setLabel:label];
   return buffer;
 }
 
@@ -1270,15 +1396,12 @@ int64_t resolve_fallback_radius(int64_t texture_size, int64_t atlas_cols, int64_
 }  // namespace
 
 bool metal_device_available() {
-  @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    return device != nil;
-  }
+  return cached_default_metal_device() != nil;
 }
 
 std::string metal_device_name() {
   @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> device = cached_default_metal_device();
     if (device == nil) {
       return "unavailable";
     }
@@ -1372,6 +1495,9 @@ nb::dict bake_pbr_texture_metal(
   std::vector<float> uvs = load_uvs_flat(uvs_object, static_cast<int64_t>(mesh.vertices.size()));
   const bool use_uv_bins = atlas_cols == 0 && atlas_rows == 0;
   UvBins uv_bins = build_uv_bins(mesh, uvs, texture_size, use_uv_bins);
+  const size_t mesh_face_count = mesh.faces.size();
+  release_vec(mesh.vertices);
+  release_vec(mesh.faces);
   std::array<float, 3> origin = parse_origin(origin_object);
   float resolved_voxel_size = std::isfinite(voxel_size) ? static_cast<float>(voxel_size) : std::numeric_limits<float>::quiet_NaN();
   int32_t grid_z = 0;
@@ -1385,6 +1511,7 @@ nb::dict bake_pbr_texture_metal(
       &grid_z,
       &grid_y,
       &grid_x);
+  const int64_t voxel_count = static_cast<int64_t>(records.size());
   nb::gil_scoped_release native_release;
 
   const uint64_t stride_x = 1;
@@ -1400,6 +1527,9 @@ nb::dict bake_pbr_texture_metal(
       attributes.push_back(value);
     }
   }
+  if (!source_projection_enabled) {
+    release_vec(records);
+  }
 
   checked_u32(vertices.size(), "vertex buffer");
   checked_u32(faces.size(), "face buffer");
@@ -1412,76 +1542,89 @@ nb::dict bake_pbr_texture_metal(
   const size_t base_bytes = checked_size(checked_mul(pixel_count, 4, "base color output"), "base color output");
   const size_t mr_bytes = checked_size(checked_mul(pixel_count, 3, "metallic roughness output"), "metallic roughness output");
   const size_t coverage_bytes = checked_size(pixel_count, "coverage output");
-  const size_t surface_position_bytes = checked_size(
-      checked_mul(pixel_count, 3 * sizeof(float), "surface position output"),
-      "surface position output");
+  const uint64_t surface_position_float_count = source_projection_enabled
+      ? checked_mul(pixel_count, 3, "surface position float count")
+      : 0;
+  const size_t surface_position_bytes = source_projection_enabled
+      ? checked_size(
+            checked_mul(pixel_count, 3 * sizeof(float), "surface position output"),
+            "surface position output")
+      : 16;
+
+  const int64_t fallback_radius = resolve_fallback_radius(texture_size, atlas_cols, atlas_rows);
+  const BakeConfig config{
+      checked_u32(static_cast<uint64_t>(texture_size), "texture_size"),
+      checked_u32(mesh_face_count, "face count"),
+      checked_u32(static_cast<uint64_t>(voxel_count), "voxel count"),
+      checked_u32(static_cast<uint64_t>(atlas_cols), "atlas_cols"),
+      checked_u32(static_cast<uint64_t>(atlas_rows), "atlas_rows"),
+      checked_u32(static_cast<uint64_t>(atlas_faces_per_tile), "atlas_faces_per_tile"),
+      static_cast<float>(tile_padding),
+      origin[0],
+      origin[1],
+      origin[2],
+      resolved_voxel_size,
+      stride_z,
+      stride_y,
+      stride_x,
+      grid_z,
+      grid_y,
+      grid_x,
+      checked_u32(static_cast<uint64_t>(fallback_radius), "fallback_radius"),
+      uv_bins.cols,
+      uv_bins.rows,
+      source_projection_enabled ? 1u : 0u,
+  };
+
+  std::vector<uint8_t> base_color;
+  std::vector<uint8_t> metallic_roughness;
+  std::vector<uint8_t> coverage;
+  std::vector<float> surface_positions;
 
   @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (device == nil) {
-      throw std::runtime_error("Metal device unavailable for mlx-spatial SpatialKit texture bake");
-    }
+    const MetalBakeRuntime runtime = get_metal_bake_runtime();
+    id<MTLDevice> device = runtime.device;
+    id<MTLComputePipelineState> pipeline = runtime.pipeline;
+    id<MTLCommandQueue> queue = runtime.queue;
 
-    NSError *error = nil;
-    id<MTLLibrary> library = load_texture_bake_library(device);
-    id<MTLFunction> function = [library newFunctionWithName:@"mlx_spatialkit_bake_pbr_texture"];
-    if (function == nil) {
-      throw std::runtime_error("failed to load mlx_spatialkit_bake_pbr_texture Metal function");
-    }
-    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
-    if (pipeline == nil) {
-      throw metal_error("failed to create mlx-spatial SpatialKit texture bake Metal pipeline", error);
-    }
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    if (queue == nil) {
-      throw std::runtime_error("failed to create mlx-spatial SpatialKit Metal command queue");
-    }
-
-    const int64_t fallback_radius = resolve_fallback_radius(texture_size, atlas_cols, atlas_rows);
-    BakeConfig config{
-        checked_u32(static_cast<uint64_t>(texture_size), "texture_size"),
-        checked_u32(mesh.faces.size(), "face count"),
-        checked_u32(records.size(), "voxel count"),
-        checked_u32(static_cast<uint64_t>(atlas_cols), "atlas_cols"),
-        checked_u32(static_cast<uint64_t>(atlas_rows), "atlas_rows"),
-        checked_u32(static_cast<uint64_t>(atlas_faces_per_tile), "atlas_faces_per_tile"),
-        static_cast<float>(tile_padding),
-        origin[0],
-        origin[1],
-        origin[2],
-        resolved_voxel_size,
-        stride_z,
-        stride_y,
-        stride_x,
-        grid_z,
-        grid_y,
-        grid_x,
-        checked_u32(static_cast<uint64_t>(fallback_radius), "fallback_radius"),
-        uv_bins.cols,
-        uv_bins.rows,
-    };
-
-    id<MTLBuffer> vertex_buffer = make_buffer(device, vertices.data(), vertices.size() * sizeof(float), @"mlx-spatial SpatialKit vertices");
-    id<MTLBuffer> face_buffer = make_buffer(device, faces.data(), faces.size() * sizeof(int32_t), @"mlx-spatial SpatialKit faces");
-    id<MTLBuffer> uv_buffer = make_buffer(device, uvs.data(), uvs.size() * sizeof(float), @"mlx-spatial SpatialKit uvs");
-    id<MTLBuffer> key_buffer = make_buffer(device, keys.data(), keys.size() * sizeof(uint64_t), @"mlx-spatial SpatialKit voxel keys");
-    id<MTLBuffer> attr_buffer = make_buffer(device, attributes.data(), attributes.size() * sizeof(float), @"mlx-spatial SpatialKit voxel attributes");
-    id<MTLBuffer> config_buffer = make_buffer(device, &config, sizeof(BakeConfig), @"mlx-spatial SpatialKit bake config");
-    id<MTLBuffer> base_buffer = make_output_buffer(device, base_bytes, @"mlx-spatial SpatialKit base color");
-    id<MTLBuffer> mr_buffer = make_output_buffer(device, mr_bytes, @"mlx-spatial SpatialKit metallic roughness");
-    id<MTLBuffer> coverage_buffer = make_output_buffer(device, coverage_bytes, @"mlx-spatial SpatialKit coverage");
-    id<MTLBuffer> surface_position_buffer =
+    ScopedObjcRef<id<MTLBuffer>> vertex_buffer =
+        make_buffer(device, vertices.data(), vertices.size() * sizeof(float), @"mlx-spatial SpatialKit vertices");
+    ScopedObjcRef<id<MTLBuffer>> face_buffer =
+        make_buffer(device, faces.data(), faces.size() * sizeof(int32_t), @"mlx-spatial SpatialKit faces");
+    ScopedObjcRef<id<MTLBuffer>> uv_buffer =
+        make_buffer(device, uvs.data(), uvs.size() * sizeof(float), @"mlx-spatial SpatialKit uvs");
+    ScopedObjcRef<id<MTLBuffer>> key_buffer =
+        make_buffer(device, keys.data(), keys.size() * sizeof(uint64_t), @"mlx-spatial SpatialKit voxel keys");
+    ScopedObjcRef<id<MTLBuffer>> attr_buffer =
+        make_buffer(device, attributes.data(), attributes.size() * sizeof(float), @"mlx-spatial SpatialKit voxel attributes");
+    ScopedObjcRef<id<MTLBuffer>> config_buffer =
+        make_buffer(device, &config, sizeof(BakeConfig), @"mlx-spatial SpatialKit bake config");
+    ScopedObjcRef<id<MTLBuffer>> base_buffer =
+        make_output_buffer(device, base_bytes, @"mlx-spatial SpatialKit base color");
+    ScopedObjcRef<id<MTLBuffer>> mr_buffer =
+        make_output_buffer(device, mr_bytes, @"mlx-spatial SpatialKit metallic roughness");
+    ScopedObjcRef<id<MTLBuffer>> coverage_buffer =
+        make_output_buffer(device, coverage_bytes, @"mlx-spatial SpatialKit coverage");
+    ScopedObjcRef<id<MTLBuffer>> surface_position_buffer =
         make_output_buffer(device, surface_position_bytes, @"mlx-spatial SpatialKit UV surface positions");
-    id<MTLBuffer> uv_bin_offsets_buffer = make_buffer(
+    ScopedObjcRef<id<MTLBuffer>> uv_bin_offsets_buffer = make_buffer(
         device,
         uv_bins.offsets.data(),
         uv_bins.offsets.size() * sizeof(uint32_t),
         @"mlx-spatial SpatialKit UV bin offsets");
-    id<MTLBuffer> uv_bin_faces_buffer = make_buffer(
+    ScopedObjcRef<id<MTLBuffer>> uv_bin_faces_buffer = make_buffer(
         device,
         uv_bins.faces.data(),
         uv_bins.faces.size() * sizeof(int32_t),
         @"mlx-spatial SpatialKit UV bin faces");
+
+    release_vec(vertices);
+    release_vec(faces);
+    release_vec(uvs);
+    release_vec(keys);
+    release_vec(attributes);
+    release_vec(uv_bins.offsets);
+    release_vec(uv_bins.faces);
 
     id<MTLCommandBuffer> command_buffer = [queue commandBuffer];
     if (command_buffer == nil) {
@@ -1492,18 +1635,18 @@ nb::dict bake_pbr_texture_metal(
       throw std::runtime_error("failed to create mlx-spatial SpatialKit Metal command encoder");
     }
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:vertex_buffer offset:0 atIndex:0];
-    [encoder setBuffer:face_buffer offset:0 atIndex:1];
-    [encoder setBuffer:uv_buffer offset:0 atIndex:2];
-    [encoder setBuffer:key_buffer offset:0 atIndex:3];
-    [encoder setBuffer:attr_buffer offset:0 atIndex:4];
-    [encoder setBuffer:config_buffer offset:0 atIndex:5];
-    [encoder setBuffer:base_buffer offset:0 atIndex:6];
-    [encoder setBuffer:mr_buffer offset:0 atIndex:7];
-    [encoder setBuffer:coverage_buffer offset:0 atIndex:8];
-    [encoder setBuffer:uv_bin_offsets_buffer offset:0 atIndex:9];
-    [encoder setBuffer:uv_bin_faces_buffer offset:0 atIndex:10];
-    [encoder setBuffer:surface_position_buffer offset:0 atIndex:11];
+    [encoder setBuffer:vertex_buffer.get() offset:0 atIndex:0];
+    [encoder setBuffer:face_buffer.get() offset:0 atIndex:1];
+    [encoder setBuffer:uv_buffer.get() offset:0 atIndex:2];
+    [encoder setBuffer:key_buffer.get() offset:0 atIndex:3];
+    [encoder setBuffer:attr_buffer.get() offset:0 atIndex:4];
+    [encoder setBuffer:config_buffer.get() offset:0 atIndex:5];
+    [encoder setBuffer:base_buffer.get() offset:0 atIndex:6];
+    [encoder setBuffer:mr_buffer.get() offset:0 atIndex:7];
+    [encoder setBuffer:coverage_buffer.get() offset:0 atIndex:8];
+    [encoder setBuffer:uv_bin_offsets_buffer.get() offset:0 atIndex:9];
+    [encoder setBuffer:uv_bin_faces_buffer.get() offset:0 atIndex:10];
+    [encoder setBuffer:surface_position_buffer.get() offset:0 atIndex:11];
     const NSUInteger thread_width = std::min<NSUInteger>(16, [pipeline threadExecutionWidth]);
     const NSUInteger thread_height = std::max<NSUInteger>(1, std::min<NSUInteger>(16, [pipeline maxTotalThreadsPerThreadgroup] / thread_width));
     MTLSize threads_per_group = MTLSizeMake(thread_width, thread_height, 1);
@@ -1516,275 +1659,280 @@ nb::dict bake_pbr_texture_metal(
       throw metal_error("mlx-spatial SpatialKit Metal texture bake command failed", [command_buffer error]);
     }
 
-    const auto *base_ptr = static_cast<const uint8_t *>([base_buffer contents]);
-    const auto *mr_ptr = static_cast<const uint8_t *>([mr_buffer contents]);
-    const auto *coverage_ptr = static_cast<const uint8_t *>([coverage_buffer contents]);
-    const auto *surface_position_ptr = static_cast<const float *>([surface_position_buffer contents]);
-    std::vector<uint8_t> base_color(base_ptr, base_ptr + base_bytes);
-    std::vector<uint8_t> metallic_roughness(mr_ptr, mr_ptr + mr_bytes);
-    std::vector<uint8_t> coverage(coverage_ptr, coverage_ptr + coverage_bytes);
-    const uint64_t surface_position_float_count = checked_mul(pixel_count, 3, "surface position float count");
-    std::vector<float> surface_positions(
-        surface_position_ptr,
-        surface_position_ptr + checked_size(surface_position_float_count, "surface position floats"));
-
-    ReferenceSampleStats reference_sample_stats;
+    const auto *base_ptr = static_cast<const uint8_t *>([base_buffer.get() contents]);
+    const auto *mr_ptr = static_cast<const uint8_t *>([mr_buffer.get() contents]);
+    const auto *coverage_ptr = static_cast<const uint8_t *>([coverage_buffer.get() contents]);
+    base_color.assign(base_ptr, base_ptr + base_bytes);
+    metallic_roughness.assign(mr_ptr, mr_ptr + mr_bytes);
+    coverage.assign(coverage_ptr, coverage_ptr + coverage_bytes);
     if (source_projection_enabled) {
-      reference_sample_stats = apply_reference_projection_and_trilinear_sampling(
-          source_mesh,
-          surface_positions,
-          records,
-          origin,
-          resolved_voxel_size,
-          grid_z,
-          grid_y,
-          grid_x,
-          fallback_radius,
-          source_projection_fallback_enabled,
-          source_projection_fallback_neighbors,
-          source_projection_fallback_max_distance_voxels,
-          base_color,
-          metallic_roughness,
-          coverage);
+      const auto *surface_position_ptr = static_cast<const float *>([surface_position_buffer.get() contents]);
+      surface_positions.assign(
+          surface_position_ptr,
+          surface_position_ptr + checked_size(surface_position_float_count, "surface position floats"));
     }
-
-    int64_t exact_missing_before_fill = 0;
-    for (uint8_t value : coverage) {
-      if (value == 2 || value == 4) {
-        exact_missing_before_fill += 1;
-      }
-    }
-
-    // Slice-2 raw contract freeze (Codex P0-1): snapshot the channels and
-    // coverage status produced by sampling + reference trilinear + KNN fallback,
-    // BEFORE any dilation / surface-fill / gutter / render-padding mutates them.
-    // This is the exact pre-postprocess input the reference (cv2 INPAINT_TELEA)
-    // and our native Telea must both inpaint against, so oracle parity is
-    // anchored to the true contract rather than a post-mutation mask.
-    std::vector<uint8_t> raw_base_color;
-    std::vector<uint8_t> raw_metallic_roughness;
-    std::vector<uint8_t> raw_coverage;
-    if (expose_raw_postprocess_inputs) {
-      raw_base_color = base_color;
-      raw_metallic_roughness = metallic_roughness;
-      raw_coverage = coverage;
-    }
-
-    // Legacy dilation/surface-fill/gutter/render-padding postprocess. Skipped
-    // whole when apply_legacy_postprocess is false (the Slice-3 reference Telea
-    // path runs its own postprocess over the raw channels in Python), leaving the
-    // channels + coverage raw and all legacy fill counters honestly zero.
-    int64_t dilation_passes = 0;
-    const int64_t dilation_max_passes = resolve_dilation_max_passes(texture_size, atlas_cols, atlas_rows);
-    int64_t dilation_filled = 0;
-    int64_t surface_fill_seed_texels = 0;
-    int64_t surface_fill_cross_gap_prevented = 0;
-    int64_t surface_filled = 0;
-    constexpr int64_t gutter_fill_max_passes = 4;
-    int64_t gutter_fill_passes = 0;
-    int64_t gutter_filled = 0;
-    int64_t render_padding_seed_texels = 0;
-    int64_t render_padding_filled = 0;
-    if (apply_legacy_postprocess) {
-      dilation_filled = dilate_missing_surface_texels(
-          base_color,
-          metallic_roughness,
-          coverage,
-          texture_size,
-          dilation_max_passes,
-          &dilation_passes);
-      if (surface_fill) {
-        surface_filled = fill_remaining_surface_texels(
-            base_color,
-            metallic_roughness,
-            coverage,
-            texture_size,
-            &surface_fill_seed_texels,
-            &surface_fill_cross_gap_prevented);
-      }
-      gutter_filled = fill_no_face_gutter_texels(
-          base_color,
-          metallic_roughness,
-          coverage,
-          texture_size,
-          gutter_fill_max_passes,
-          &gutter_fill_passes);
-      if (render_padding) {
-        render_padding_filled = fill_render_padding_texels(
-            base_color,
-            metallic_roughness,
-            texture_size,
-            &render_padding_seed_texels);
-      }
-    }
-
-    int64_t no_face = 0;
-    int64_t sampled = 0;
-    int64_t fallback_filled = 0;
-    int64_t surface_filled_count = 0;
-    int64_t missing = 0;
-    int64_t out_of_grid = 0;
-    for (uint8_t value : coverage) {
-      if (value == 0) {
-        no_face += 1;
-      } else if (value == 1) {
-        sampled += 1;
-      } else if (value == 2) {
-        missing += 1;
-      } else if (value == 3) {
-        out_of_grid += 1;
-      } else if (value == 4) {
-        fallback_filled += 1;
-      } else if (value == 5) {
-        surface_filled_count += 1;
-      }
-    }
-    int64_t visible_base_color = 0;
-    int64_t render_visible_base_color = 0;
-    int64_t nonzero_rgb = 0;
-    for (uint64_t pixel = 0; pixel < pixel_count; ++pixel) {
-      const size_t offset = static_cast<size_t>(pixel) * 4;
-      if (base_color[offset + 3] != 0) {
-        render_visible_base_color += 1;
-        const uint8_t status = coverage[static_cast<size_t>(pixel)];
-        if (status == 1 || status == 4 || status == 5) {
-          visible_base_color += 1;
-        }
-      }
-      if (base_color[offset + 0] != 0 || base_color[offset + 1] != 0 || base_color[offset + 2] != 0) {
-        nonzero_rgb += 1;
-      }
-    }
-    const int64_t surface = sampled + missing + out_of_grid + fallback_filled + surface_filled_count;
-    const int64_t exact_missing = exact_missing_before_fill;
-    const double pixel_denominator = static_cast<double>(pixel_count);
-    const double surface_denominator = surface > 0 ? static_cast<double>(surface) : 1.0;
-
-    nb::gil_scoped_acquire acquire;
-    nb::dict stats;
-    stats["backend"] = atlas_cols > 0 && atlas_rows > 0 ? "metal-face-atlas-nearest" : "metal-uv-binned-nearest";
-    stats["framework"] = "metal";
-    stats["execution_device"] = "apple-gpu";
-    stats["gpu_submission_confirmed"] = true;
-    stats["metal_device"] = metal_device_name();
-    stats["texture_size"] = texture_size;
-    stats["texture_pixel_count"] = static_cast<int64_t>(pixel_count);
-    stats["voxel_count"] = static_cast<int64_t>(records.size());
-    stats["texture_coordinate_order"] = "batch-x-y-z";
-    stats["no_face_texel_count"] = no_face;
-    stats["uv_surface_texel_count"] = surface;
-    stats["exact_sampled_texel_count"] = sampled;
-    stats["sampled_texel_count"] = sampled;
-    stats["fallback_filled_texel_count"] = fallback_filled;
-    stats["surface_fill_enabled"] = surface_fill;
-    stats["surface_fill_traversal_policy"] =
-        surface_fill ? "uv-surface-only-no-face-gap-blocked" : "disabled";
-    stats["surface_fill_seed_texel_count"] = surface_fill_seed_texels;
-    stats["surface_fill_cross_gap_prevented_count"] = surface_fill_cross_gap_prevented;
-    stats["surface_filled_texel_count"] = surface_filled_count;
-    stats["surface_fill_filled_texel_count"] = surface_filled;
-    stats["surface_unfilled_texel_count"] = missing + out_of_grid;
-    stats["dilation_filled_texel_count"] = dilation_filled;
-    stats["dilation_pass_count"] = dilation_passes;
-    stats["gutter_fill_enabled"] = true;
-    stats["gutter_fill_max_passes"] = gutter_fill_max_passes;
-    stats["gutter_fill_pass_count"] = gutter_fill_passes;
-    stats["gutter_filled_texel_count"] = gutter_filled;
-    stats["render_padding_enabled"] = render_padding;
-    stats["render_padding_policy"] =
-        render_padding ? "opaque-glb-nearest-inpaint-after-diagnostics" : "disabled";
-    stats["render_padding_seed_texel_count"] = render_padding_seed_texels;
-    stats["render_padding_filled_texel_count"] = render_padding_filled;
-    stats["exact_missing_texel_count"] = exact_missing;
-    stats["missing_texel_count"] = missing;
-    stats["out_of_grid_texel_count"] = out_of_grid;
-    stats["visible_base_color_texel_count"] = visible_base_color;
-    stats["render_visible_base_color_texel_count"] = render_visible_base_color;
-    stats["nonzero_rgb_texel_count"] = nonzero_rgb;
-    stats["raw_coverage_ratio"] = static_cast<double>(sampled) / pixel_denominator;
-    stats["final_visible_coverage_ratio"] = static_cast<double>(visible_base_color) / pixel_denominator;
-    stats["render_alpha_coverage_ratio"] = static_cast<double>(render_visible_base_color) / pixel_denominator;
-    stats["uv_surface_exact_coverage_ratio"] = static_cast<double>(sampled) / surface_denominator;
-    stats["uv_surface_final_visible_coverage_ratio"] = static_cast<double>(visible_base_color) / surface_denominator;
-    stats["coverage_ratio"] = static_cast<double>(visible_base_color) / pixel_denominator;
-    stats["origin"] = nb::make_tuple(origin[0], origin[1], origin[2]);
-    stats["voxel_size"] = resolved_voxel_size;
-    stats["atlas_cols"] = atlas_cols;
-    stats["atlas_rows"] = atlas_rows;
-    stats["atlas_faces_per_tile"] = atlas_faces_per_tile;
-    stats["uv_bin_cols"] = uv_bins.cols;
-    stats["uv_bin_rows"] = uv_bins.rows;
-    stats["uv_bin_count"] = static_cast<int64_t>(static_cast<uint64_t>(uv_bins.cols) * static_cast<uint64_t>(uv_bins.rows));
-    stats["uv_bin_face_reference_count"] = static_cast<int64_t>(uv_bins.reference_count);
-    stats["uv_bin_max_candidate_faces"] = static_cast<int64_t>(uv_bins.max_candidates);
-    stats["uv_bin_non_empty_count"] = static_cast<int64_t>(uv_bins.non_empty_bins);
-    stats["uv_bin_average_candidate_faces"] = uv_bins.cols > 0 && uv_bins.rows > 0
-        ? static_cast<double>(uv_bins.reference_count) / static_cast<double>(static_cast<uint64_t>(uv_bins.cols) * static_cast<uint64_t>(uv_bins.rows))
-        : 0.0;
-    stats["uv_bin_face_reference_guard"] = static_cast<int64_t>(kMaxUvBinFaceReferences);
-    stats["uv_bin_guard_passed"] = true;
-    stats["fallback_radius"] = config.fallback_radius;
-    stats["dilation_max_passes"] = dilation_max_passes;
-    stats["uv_raster_interpolate_reference"] = source_projection_enabled;
-    stats["source_projection_used"] = source_projection_enabled;
-    stats["source_projection_detail"] = source_projection_enabled ? "native_bvh" : "none";
-    stats["source_projection_source_vertices"] = reference_sample_stats.source_vertices;
-    stats["source_projection_source_faces"] = reference_sample_stats.source_faces;
-    stats["source_projection_bvh_nodes"] = reference_sample_stats.bvh_nodes;
-    stats["source_projection_cpu_workers"] = reference_sample_stats.cpu_workers;
-    stats["source_projection_input_texel_count"] = reference_sample_stats.uv_surface_texels;
-    stats["source_projection_projected_texel_count"] = reference_sample_stats.projected_texels;
-    stats["source_projection_returns_face_id"] = source_projection_enabled;
-    stats["source_projection_returns_barycentric"] = source_projection_enabled;
-    stats["source_projection_max_distance"] = reference_sample_stats.max_projection_distance;
-    // Honest sampling_mode reports the PRIMARY measured algorithm; the sparse
-    // KNN fallback (a documented sparse-vs-dense deviation) is a separate,
-    // bounded policy stat. The reference-stage gate requires mode == "trilinear"
-    // AND counter conservation AND a bounded fallback fraction, so the label
-    // cannot game the gate (measured on real fixtures: fallback fraction ~2e-5).
-    stats["sampling_mode"] = source_projection_enabled ? "trilinear" : "nearest";
-    stats["sampling_fallback_policy"] = source_projection_enabled
-        ? (source_projection_fallback_enabled ? "sparse-knn" : "none")
-        : "kernel-nearest";
-    stats["nearest_fallback_enabled"] = source_projection_enabled ? source_projection_fallback_enabled : true;
-    stats["nearest_fallback_scope"] = source_projection_enabled
-        ? (source_projection_fallback_enabled ? "source-projection-sparse-knn"
-                                              : "disabled-source-projection-trilinear-only")
-        : "metal-kernel-missing-voxel";
-    stats["source_projection_nearest_fallback_enabled"] = source_projection_fallback_enabled;
-    stats["source_projection_nearest_fallback_mode"] =
-        source_projection_enabled ? source_projection_fallback_mode : "none";
-    stats["source_projection_nearest_fallback_k_neighbors"] =
-        source_projection_fallback_enabled ? source_projection_fallback_neighbors : 0;
-    stats["source_projection_nearest_fallback_max_distance_voxels"] =
-        source_projection_fallback_enabled ? source_projection_fallback_max_distance_voxels : 0.0;
-    stats["source_projection_nearest_fallback_weight_epsilon_voxels"] =
-        source_projection_fallback_enabled ? kSourceProjectionFallbackWeightEpsilonVoxels : 0.0;
-    stats["source_projection_nearest_fallback_texel_count"] =
-        reference_sample_stats.nearest_fallback_sampled_texels;
-    stats["source_projection_nearest_fallback_missing_texel_count"] =
-        reference_sample_stats.nearest_fallback_missing_texels;
-    stats["trilinear_sampled_texel_count"] = reference_sample_stats.trilinear_sampled_texels;
-    stats["trilinear_missing_corner_texel_count"] = reference_sample_stats.trilinear_missing_corner_texels;
-    stats["trilinear_out_of_grid_corner_texel_count"] = reference_sample_stats.trilinear_out_of_grid_corner_texels;
-    stats["trilinear_invalid_texel_count"] = reference_sample_stats.trilinear_invalid_texels;
-    stats["postprocess_mode"] = !apply_legacy_postprocess
-                                    ? "raw-passthrough"
-                                    : (surface_fill ? "native-dilation-and-surface-fill" : "native-dilation-only");
-    stats["legacy_postprocess_applied"] = apply_legacy_postprocess;
-
-    nb::dict result;
-    result["base_color_rgba"] = mesh_common::make_uint8_array(std::move(base_color), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 4);
-    result["metallic_roughness"] = mesh_common::make_uint8_array(std::move(metallic_roughness), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 3);
-    result["coverage_mask"] = mesh_common::make_uint8_array(std::move(coverage), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size));
-    if (expose_raw_postprocess_inputs) {
-      result["raw_base_color_rgba"] = mesh_common::make_uint8_array(std::move(raw_base_color), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 4);
-      result["raw_metallic_roughness"] = mesh_common::make_uint8_array(std::move(raw_metallic_roughness), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 3);
-      result["raw_coverage_status"] = mesh_common::make_uint8_array(std::move(raw_coverage), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size));
-    }
-    result["stats"] = stats;
-    return result;
   }
+
+  ReferenceSampleStats reference_sample_stats;
+  if (source_projection_enabled) {
+    reference_sample_stats = apply_reference_projection_and_trilinear_sampling(
+        source_mesh,
+        surface_positions,
+        records,
+        origin,
+        resolved_voxel_size,
+        grid_z,
+        grid_y,
+        grid_x,
+        fallback_radius,
+        source_projection_fallback_enabled,
+        source_projection_fallback_neighbors,
+        source_projection_fallback_max_distance_voxels,
+        base_color,
+        metallic_roughness,
+        coverage);
+    release_vec(surface_positions);
+    release_vec(source_mesh.vertices);
+    release_vec(source_mesh.faces);
+    release_vec(records);
+  }
+
+  int64_t exact_missing_before_fill = 0;
+  for (uint8_t value : coverage) {
+    if (value == 2 || value == 4) {
+      exact_missing_before_fill += 1;
+    }
+  }
+
+  // Slice-2 raw contract freeze (Codex P0-1): snapshot the channels and
+  // coverage status produced by sampling + reference trilinear + KNN fallback,
+  // BEFORE any dilation / surface-fill / gutter / render-padding mutates them.
+  // This is the exact pre-postprocess input the reference (cv2 INPAINT_TELEA)
+  // and our native Telea must both inpaint against, so oracle parity is
+  // anchored to the true contract rather than a post-mutation mask.
+  std::vector<uint8_t> raw_base_color;
+  std::vector<uint8_t> raw_metallic_roughness;
+  std::vector<uint8_t> raw_coverage;
+  if (expose_raw_postprocess_inputs) {
+    raw_base_color = base_color;
+    raw_metallic_roughness = metallic_roughness;
+    raw_coverage = coverage;
+  }
+
+  // Legacy dilation/surface-fill/gutter/render-padding postprocess. Skipped
+  // whole when apply_legacy_postprocess is false (the Slice-3 reference Telea
+  // path runs its own postprocess over the raw channels in Python), leaving the
+  // channels + coverage raw and all legacy fill counters honestly zero.
+  int64_t dilation_passes = 0;
+  const int64_t dilation_max_passes = resolve_dilation_max_passes(texture_size, atlas_cols, atlas_rows);
+  int64_t dilation_filled = 0;
+  int64_t surface_fill_seed_texels = 0;
+  int64_t surface_fill_cross_gap_prevented = 0;
+  int64_t surface_filled = 0;
+  constexpr int64_t gutter_fill_max_passes = 4;
+  int64_t gutter_fill_passes = 0;
+  int64_t gutter_filled = 0;
+  int64_t render_padding_seed_texels = 0;
+  int64_t render_padding_filled = 0;
+  if (apply_legacy_postprocess) {
+    dilation_filled = dilate_missing_surface_texels(
+        base_color,
+        metallic_roughness,
+        coverage,
+        texture_size,
+        dilation_max_passes,
+        &dilation_passes);
+    if (surface_fill) {
+      surface_filled = fill_remaining_surface_texels(
+          base_color,
+          metallic_roughness,
+          coverage,
+          texture_size,
+          &surface_fill_seed_texels,
+          &surface_fill_cross_gap_prevented);
+    }
+    gutter_filled = fill_no_face_gutter_texels(
+        base_color,
+        metallic_roughness,
+        coverage,
+        texture_size,
+        gutter_fill_max_passes,
+        &gutter_fill_passes);
+    if (render_padding) {
+      render_padding_filled = fill_render_padding_texels(
+          base_color,
+          metallic_roughness,
+          texture_size,
+          &render_padding_seed_texels);
+    }
+  }
+
+  int64_t no_face = 0;
+  int64_t sampled = 0;
+  int64_t fallback_filled = 0;
+  int64_t surface_filled_count = 0;
+  int64_t missing = 0;
+  int64_t out_of_grid = 0;
+  for (uint8_t value : coverage) {
+    if (value == 0) {
+      no_face += 1;
+    } else if (value == 1) {
+      sampled += 1;
+    } else if (value == 2) {
+      missing += 1;
+    } else if (value == 3) {
+      out_of_grid += 1;
+    } else if (value == 4) {
+      fallback_filled += 1;
+    } else if (value == 5) {
+      surface_filled_count += 1;
+    }
+  }
+  int64_t visible_base_color = 0;
+  int64_t render_visible_base_color = 0;
+  int64_t nonzero_rgb = 0;
+  for (uint64_t pixel = 0; pixel < pixel_count; ++pixel) {
+    const size_t offset = static_cast<size_t>(pixel) * 4;
+    if (base_color[offset + 3] != 0) {
+      render_visible_base_color += 1;
+      const uint8_t status = coverage[static_cast<size_t>(pixel)];
+      if (status == 1 || status == 4 || status == 5) {
+        visible_base_color += 1;
+      }
+    }
+    if (base_color[offset + 0] != 0 || base_color[offset + 1] != 0 || base_color[offset + 2] != 0) {
+      nonzero_rgb += 1;
+    }
+  }
+  const int64_t surface = sampled + missing + out_of_grid + fallback_filled + surface_filled_count;
+  const int64_t exact_missing = exact_missing_before_fill;
+  const double pixel_denominator = static_cast<double>(pixel_count);
+  const double surface_denominator = surface > 0 ? static_cast<double>(surface) : 1.0;
+
+  nb::gil_scoped_acquire acquire;
+  nb::dict stats;
+  stats["backend"] = atlas_cols > 0 && atlas_rows > 0 ? "metal-face-atlas-nearest" : "metal-uv-binned-nearest";
+  stats["framework"] = "metal";
+  stats["execution_device"] = "apple-gpu";
+  stats["gpu_submission_confirmed"] = true;
+  stats["metal_device"] = metal_device_name();
+  stats["texture_size"] = texture_size;
+  stats["texture_pixel_count"] = static_cast<int64_t>(pixel_count);
+  stats["voxel_count"] = voxel_count;
+  stats["texture_coordinate_order"] = "batch-x-y-z";
+  stats["no_face_texel_count"] = no_face;
+  stats["uv_surface_texel_count"] = surface;
+  stats["exact_sampled_texel_count"] = sampled;
+  stats["sampled_texel_count"] = sampled;
+  stats["fallback_filled_texel_count"] = fallback_filled;
+  stats["surface_fill_enabled"] = surface_fill;
+  stats["surface_fill_traversal_policy"] =
+      surface_fill ? "uv-surface-only-no-face-gap-blocked" : "disabled";
+  stats["surface_fill_seed_texel_count"] = surface_fill_seed_texels;
+  stats["surface_fill_cross_gap_prevented_count"] = surface_fill_cross_gap_prevented;
+  stats["surface_filled_texel_count"] = surface_filled_count;
+  stats["surface_fill_filled_texel_count"] = surface_filled;
+  stats["surface_unfilled_texel_count"] = missing + out_of_grid;
+  stats["dilation_filled_texel_count"] = dilation_filled;
+  stats["dilation_pass_count"] = dilation_passes;
+  stats["gutter_fill_enabled"] = true;
+  stats["gutter_fill_max_passes"] = gutter_fill_max_passes;
+  stats["gutter_fill_pass_count"] = gutter_fill_passes;
+  stats["gutter_filled_texel_count"] = gutter_filled;
+  stats["render_padding_enabled"] = render_padding;
+  stats["render_padding_policy"] =
+      render_padding ? "opaque-glb-nearest-inpaint-after-diagnostics" : "disabled";
+  stats["render_padding_seed_texel_count"] = render_padding_seed_texels;
+  stats["render_padding_filled_texel_count"] = render_padding_filled;
+  stats["exact_missing_texel_count"] = exact_missing;
+  stats["missing_texel_count"] = missing;
+  stats["out_of_grid_texel_count"] = out_of_grid;
+  stats["visible_base_color_texel_count"] = visible_base_color;
+  stats["render_visible_base_color_texel_count"] = render_visible_base_color;
+  stats["nonzero_rgb_texel_count"] = nonzero_rgb;
+  stats["raw_coverage_ratio"] = static_cast<double>(sampled) / pixel_denominator;
+  stats["final_visible_coverage_ratio"] = static_cast<double>(visible_base_color) / pixel_denominator;
+  stats["render_alpha_coverage_ratio"] = static_cast<double>(render_visible_base_color) / pixel_denominator;
+  stats["uv_surface_exact_coverage_ratio"] = static_cast<double>(sampled) / surface_denominator;
+  stats["uv_surface_final_visible_coverage_ratio"] = static_cast<double>(visible_base_color) / surface_denominator;
+  stats["coverage_ratio"] = static_cast<double>(visible_base_color) / pixel_denominator;
+  stats["origin"] = nb::make_tuple(origin[0], origin[1], origin[2]);
+  stats["voxel_size"] = resolved_voxel_size;
+  stats["atlas_cols"] = atlas_cols;
+  stats["atlas_rows"] = atlas_rows;
+  stats["atlas_faces_per_tile"] = atlas_faces_per_tile;
+  stats["uv_bin_cols"] = uv_bins.cols;
+  stats["uv_bin_rows"] = uv_bins.rows;
+  stats["uv_bin_count"] = static_cast<int64_t>(static_cast<uint64_t>(uv_bins.cols) * static_cast<uint64_t>(uv_bins.rows));
+  stats["uv_bin_face_reference_count"] = static_cast<int64_t>(uv_bins.reference_count);
+  stats["uv_bin_max_candidate_faces"] = static_cast<int64_t>(uv_bins.max_candidates);
+  stats["uv_bin_non_empty_count"] = static_cast<int64_t>(uv_bins.non_empty_bins);
+  stats["uv_bin_average_candidate_faces"] = uv_bins.cols > 0 && uv_bins.rows > 0
+      ? static_cast<double>(uv_bins.reference_count) / static_cast<double>(static_cast<uint64_t>(uv_bins.cols) * static_cast<uint64_t>(uv_bins.rows))
+      : 0.0;
+  stats["uv_bin_face_reference_guard"] = static_cast<int64_t>(kMaxUvBinFaceReferences);
+  stats["uv_bin_guard_passed"] = true;
+  stats["fallback_radius"] = config.fallback_radius;
+  stats["dilation_max_passes"] = dilation_max_passes;
+  stats["uv_raster_interpolate_reference"] = source_projection_enabled;
+  stats["source_projection_used"] = source_projection_enabled;
+  stats["source_projection_detail"] = source_projection_enabled ? "native_bvh" : "none";
+  stats["source_projection_source_vertices"] = reference_sample_stats.source_vertices;
+  stats["source_projection_source_faces"] = reference_sample_stats.source_faces;
+  stats["source_projection_bvh_nodes"] = reference_sample_stats.bvh_nodes;
+  stats["source_projection_cpu_workers"] = reference_sample_stats.cpu_workers;
+  stats["source_projection_input_texel_count"] = reference_sample_stats.uv_surface_texels;
+  stats["source_projection_projected_texel_count"] = reference_sample_stats.projected_texels;
+  stats["source_projection_returns_face_id"] = source_projection_enabled;
+  stats["source_projection_returns_barycentric"] = source_projection_enabled;
+  stats["source_projection_max_distance"] = reference_sample_stats.max_projection_distance;
+  // Honest sampling_mode reports the PRIMARY measured algorithm; the sparse
+  // KNN fallback (a documented sparse-vs-dense deviation) is a separate,
+  // bounded policy stat. The reference-stage gate requires mode == "trilinear"
+  // AND counter conservation AND a bounded fallback fraction, so the label
+  // cannot game the gate (measured on real fixtures: fallback fraction ~2e-5).
+  stats["sampling_mode"] = source_projection_enabled ? "trilinear" : "nearest";
+  stats["sampling_fallback_policy"] = source_projection_enabled
+      ? (source_projection_fallback_enabled ? "sparse-knn" : "none")
+      : "kernel-nearest";
+  stats["nearest_fallback_enabled"] = source_projection_enabled ? source_projection_fallback_enabled : true;
+  stats["nearest_fallback_scope"] = source_projection_enabled
+      ? (source_projection_fallback_enabled ? "source-projection-sparse-knn"
+                                            : "disabled-source-projection-trilinear-only")
+      : "metal-kernel-missing-voxel";
+  stats["source_projection_nearest_fallback_enabled"] = source_projection_fallback_enabled;
+  stats["source_projection_nearest_fallback_mode"] =
+      source_projection_enabled ? source_projection_fallback_mode : "none";
+  stats["source_projection_nearest_fallback_k_neighbors"] =
+      source_projection_fallback_enabled ? source_projection_fallback_neighbors : 0;
+  stats["source_projection_nearest_fallback_max_distance_voxels"] =
+      source_projection_fallback_enabled ? source_projection_fallback_max_distance_voxels : 0.0;
+  stats["source_projection_nearest_fallback_weight_epsilon_voxels"] =
+      source_projection_fallback_enabled ? kSourceProjectionFallbackWeightEpsilonVoxels : 0.0;
+  stats["source_projection_nearest_fallback_texel_count"] =
+      reference_sample_stats.nearest_fallback_sampled_texels;
+  stats["source_projection_nearest_fallback_missing_texel_count"] =
+      reference_sample_stats.nearest_fallback_missing_texels;
+  stats["trilinear_sampled_texel_count"] = reference_sample_stats.trilinear_sampled_texels;
+  stats["trilinear_missing_corner_texel_count"] = reference_sample_stats.trilinear_missing_corner_texels;
+  stats["trilinear_out_of_grid_corner_texel_count"] = reference_sample_stats.trilinear_out_of_grid_corner_texels;
+  stats["trilinear_invalid_texel_count"] = reference_sample_stats.trilinear_invalid_texels;
+  stats["postprocess_mode"] = !apply_legacy_postprocess
+                                  ? "raw-passthrough"
+                                  : (surface_fill ? "native-dilation-and-surface-fill" : "native-dilation-only");
+  stats["legacy_postprocess_applied"] = apply_legacy_postprocess;
+
+  nb::dict result;
+  result["base_color_rgba"] = mesh_common::make_uint8_array(std::move(base_color), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 4);
+  result["metallic_roughness"] = mesh_common::make_uint8_array(std::move(metallic_roughness), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 3);
+  result["coverage_mask"] = mesh_common::make_uint8_array(std::move(coverage), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size));
+  if (expose_raw_postprocess_inputs) {
+    result["raw_base_color_rgba"] = mesh_common::make_uint8_array(std::move(raw_base_color), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 4);
+    result["raw_metallic_roughness"] = mesh_common::make_uint8_array(std::move(raw_metallic_roughness), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size), 3);
+    result["raw_coverage_status"] = mesh_common::make_uint8_array(std::move(raw_coverage), static_cast<size_t>(texture_size), static_cast<size_t>(texture_size));
+  }
+  result["stats"] = stats;
+  return result;
 }
 
 }  // namespace mlx_spatialkit

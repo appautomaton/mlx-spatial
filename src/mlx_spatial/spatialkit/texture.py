@@ -49,12 +49,16 @@ class NativeTextureBakeResult:
 # Reference inverse-coverage statuses (o_voxel.postprocess.to_glb inpaints
 # every texel with no valid sample): no_face, missing_surface, out_of_grid.
 _TELEA_INVERSE_COVERAGE_STATUSES = (0, 2, 3)
+_TELEA_MASK_LUT = np.zeros(256, dtype=np.uint8)
+_TELEA_MASK_LUT[list(_TELEA_INVERSE_COVERAGE_STATUSES)] = 1
 
 
 def _apply_reference_telea_postprocess(
     base_color_rgba: np.ndarray,
     metallic_roughness: np.ndarray,
     coverage_status: np.ndarray,
+    *,
+    inplace: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Reference Telea postprocess over the raw inverse-coverage mask.
 
@@ -63,16 +67,38 @@ def _apply_reference_telea_postprocess(
     leaving covered texels' exact samples untouched. Alpha is inpainted, not
     shortcut to 255 (the GLB writer emits an OPAQUE material).
     """
-    mask = np.isin(coverage_status, _TELEA_INVERSE_COVERAGE_STATUSES).astype(np.uint8)
-    out_base = base_color_rgba.copy()
-    out_mr = metallic_roughness.copy()
-    out_base[:, :, :3] = telea_inpaint(np.ascontiguousarray(base_color_rgba[:, :, :3]), mask, 3)
-    out_base[:, :, 3] = telea_inpaint(np.ascontiguousarray(base_color_rgba[:, :, 3]), mask, 1)
+    if coverage_status.dtype == np.uint8:
+        mask = _TELEA_MASK_LUT[coverage_status]
+    else:
+        mask = np.isin(coverage_status, _TELEA_INVERSE_COVERAGE_STATUSES).astype(np.uint8)
+    out_base = (
+        base_color_rgba
+        if inplace and base_color_rgba.flags.writeable
+        else np.empty_like(base_color_rgba)
+    )
+    out_mr = (
+        metallic_roughness
+        if inplace and metallic_roughness.flags.writeable
+        else np.empty_like(metallic_roughness)
+    )
+    rgb = np.ascontiguousarray(base_color_rgba[:, :, :3])
+    out_base[:, :, :3] = telea_inpaint(rgb, mask, 3)
+    del rgb
+    alpha = np.ascontiguousarray(base_color_rgba[:, :, 3])
+    out_base[:, :, 3] = telea_inpaint(alpha, mask, 1)
+    del alpha
     for channel in range(out_mr.shape[2]):
-        out_mr[:, :, channel] = telea_inpaint(
-            np.ascontiguousarray(metallic_roughness[:, :, channel]), mask, 1
-        )
-    band = int(mask.sum())
+        channel_view = metallic_roughness[:, :, channel]
+        # glTF metallic-roughness leaves R unused and texture_bake.metal writes 0;
+        # Telea inpaint of an all-zero channel is identically zero, so skip the pass.
+        if channel == 0 and not np.any(channel_view):
+            if out_mr is not metallic_roughness:
+                out_mr[:, :, 0] = 0
+            continue
+        channel_buf = np.ascontiguousarray(channel_view)
+        out_mr[:, :, channel] = telea_inpaint(channel_buf, mask, 1)
+        del channel_buf
+    band = int(np.count_nonzero(mask))
     stats: dict[str, Any] = {
         "postprocess_mode": "native-telea-inpaint",
         "telea_inverse_coverage_statuses": list(_TELEA_INVERSE_COVERAGE_STATUSES),
@@ -172,31 +198,38 @@ def bake_pbr_texture(
         bool(apply_legacy_postprocess),
     )
     stats = dict(result["stats"])
-    coverage_status = np.asarray(result["coverage_mask"], dtype=np.uint8)
-    base_color_rgba = np.asarray(result["base_color_rgba"], dtype=np.uint8)
-    metallic_roughness = np.asarray(result["metallic_roughness"], dtype=np.uint8)
-    if postprocess == "telea":
-        base_color_rgba, metallic_roughness, telea_stats = _apply_reference_telea_postprocess(
-            base_color_rgba, metallic_roughness, coverage_status
-        )
-        stats.update(telea_stats)
-    stats["coverage_status_legend"] = dict(COVERAGE_STATUS_LABELS)
-    stats["coverage_status_histogram"] = coverage_status_histogram(coverage_status)
+    coverage_status = np.asarray(result.pop("coverage_mask"), dtype=np.uint8)
+    base_color_rgba = np.asarray(result.pop("base_color_rgba"), dtype=np.uint8)
+    metallic_roughness = np.asarray(result.pop("metallic_roughness"), dtype=np.uint8)
     raw_base_color = (
-        np.asarray(result["raw_base_color_rgba"], dtype=np.uint8)
+        np.asarray(result.pop("raw_base_color_rgba"), dtype=np.uint8)
         if "raw_base_color_rgba" in result
         else None
     )
     raw_metallic_roughness = (
-        np.asarray(result["raw_metallic_roughness"], dtype=np.uint8)
+        np.asarray(result.pop("raw_metallic_roughness"), dtype=np.uint8)
         if "raw_metallic_roughness" in result
         else None
     )
     raw_coverage_status = (
-        np.asarray(result["raw_coverage_status"], dtype=np.uint8)
+        np.asarray(result.pop("raw_coverage_status"), dtype=np.uint8)
         if "raw_coverage_status" in result
         else None
     )
+    if postprocess == "telea":
+        can_inplace = (
+            base_color_rgba is not raw_base_color
+            and metallic_roughness is not raw_metallic_roughness
+        )
+        base_color_rgba, metallic_roughness, telea_stats = _apply_reference_telea_postprocess(
+            base_color_rgba,
+            metallic_roughness,
+            coverage_status,
+            inplace=can_inplace,
+        )
+        stats.update(telea_stats)
+    stats["coverage_status_legend"] = dict(COVERAGE_STATUS_LABELS)
+    stats["coverage_status_histogram"] = coverage_status_histogram(coverage_status)
     return NativeTextureBakeResult(
         vertices=mesh.vertices,
         faces=mesh.faces,
@@ -238,9 +271,11 @@ def coverage_status_histogram(coverage_status: np.ndarray) -> dict[str, int]:
     status = np.asarray(coverage_status, dtype=np.uint8)
     histogram = {label: 0 for label in COVERAGE_STATUS_LABELS.values()}
     histogram["unknown"] = 0
-    values, counts = np.unique(status, return_counts=True)
-    for value, count in zip(values.tolist(), counts.tolist(), strict=True):
-        label = COVERAGE_STATUS_LABELS.get(int(value))
+    counts = np.bincount(status.ravel())
+    for value, count in enumerate(counts.tolist()):
+        if count == 0:
+            continue
+        label = COVERAGE_STATUS_LABELS.get(value)
         if label is None:
             histogram["unknown"] += int(count)
         else:

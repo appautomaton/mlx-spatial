@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import struct
 import zlib
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from mlx_spatial.spatialkit import (
@@ -76,7 +78,7 @@ def _accessor_vec3(document: dict, bin_blob: bytes, accessor_index: int) -> np.n
     return np.asarray(values, dtype=np.float32).reshape(count, 3)
 
 
-def _png_pixels(png: bytes) -> np.ndarray:
+def _png_idat_stream(png: bytes) -> tuple[int, int, int, bytes]:
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
     pos = 8
     width = 0
@@ -105,17 +107,18 @@ def _png_pixels(png: bytes) -> np.ndarray:
         elif chunk_type == b"IEND":
             break
     assert width > 0 and height > 0 and channels > 0
-    raw = zlib.decompress(bytes(idat))
-    row_bytes = width * channels
-    rows = []
-    offset = 0
-    for _ in range(height):
-        filter_type = raw[offset]
-        offset += 1
-        assert filter_type == 0
-        rows.append(raw[offset : offset + row_bytes])
-        offset += row_bytes
-    return np.frombuffer(b"".join(rows), dtype=np.uint8).reshape(height, width, channels)
+    return width, height, channels, bytes(idat)
+
+
+def _png_pixels(png: bytes) -> np.ndarray:
+    width, height, channels, _ = _png_idat_stream(png)
+    expected_mode = "RGBA" if channels == 4 else "RGB"
+    with io.BytesIO(png) as stream, Image.open(stream) as image:
+        image.load()
+        assert image.mode == expected_mode
+        pixels = np.asarray(image, dtype=np.uint8)
+    assert pixels.shape == (height, width, channels)
+    return pixels
 
 
 def test_make_face_atlas_uvs_duplicates_vertices_and_returns_stats() -> None:
@@ -513,6 +516,55 @@ def test_textured_glb_payload_preserves_material_channels_separately_from_normal
     normals = _accessor_vec3(document, bin_blob, primitive["attributes"]["NORMAL"])
     assert normals.shape == (6, 3)
     np.testing.assert_allclose(np.linalg.norm(normals, axis=1), np.ones(6), atol=1e-6)
+
+
+def test_textured_glb_payload_uses_compressed_sub_filtered_pngs_and_decodes_bit_identically() -> None:
+    vertices, faces = _fixture_mesh()
+    mesh = make_face_atlas_uvs(vertices, faces)
+    height, width = 128, 128
+    yy, xx = np.mgrid[0:height, 0:width]
+    base_color = np.stack(
+        [
+            (xx * 2) % 256,
+            (yy * 2) % 256,
+            (xx + yy) % 256,
+            np.where((xx + yy) % 8 == 0, 0, 255),
+        ],
+        axis=-1,
+    ).astype(np.uint8)
+    metallic_roughness = np.stack(
+        [
+            np.zeros((height, width), dtype=np.uint8),
+            (xx * 2) % 256,
+            (yy * 2) % 256,
+        ],
+        axis=-1,
+    ).astype(np.uint8)
+
+    payload = textured_glb_payload(
+        mesh,
+        base_color_rgba=base_color,
+        metallic_roughness=metallic_roughness,
+    )
+
+    for image_name, expected in (
+        ("baseColorTexture", base_color),
+        ("metallicRoughnessTexture", metallic_roughness),
+    ):
+        png_bytes = glb_image_payload(payload, image_name)
+        assert len(png_bytes) < expected.nbytes
+        parsed_w, parsed_h, parsed_c, idat = _png_idat_stream(png_bytes)
+        assert (parsed_h, parsed_w, parsed_c) == expected.shape
+        # Verify zlib deflate compression (not stored blocks) and PNG Sub filter (1).
+        assert (idat[0] & 0x0F) == 8
+        assert ((idat[2] >> 1) & 0x03) in (1, 2)
+        raw_filtered = zlib.decompress(idat)
+        assert len(idat) < len(raw_filtered)
+        stride = 1 + parsed_w * parsed_c
+        assert len(raw_filtered) == parsed_h * stride
+        row_filters = {raw_filtered[row * stride] for row in range(parsed_h)}
+        assert row_filters == {1}
+        np.testing.assert_array_equal(_png_pixels(png_bytes), expected)
 
 
 def test_textured_glb_payload_smooths_normals_across_duplicate_position_seams() -> None:

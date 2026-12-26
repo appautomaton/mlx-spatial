@@ -6,7 +6,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,14 +40,25 @@ struct VoxelCoord {
 };
 
 struct CellDualData {
-  int component_count = 0;
-  std::array<std::array<double, 3>, 12> positions{};
+  int8_t component_count = 0;
   std::array<int8_t, 12> edge_components{};
 
   CellDualData() {
     edge_components.fill(-1);
   }
 };
+
+struct OverflowDualPosition {
+  size_t cell_index = 0;
+  int8_t component = 0;
+  std::array<double, 3> position{};
+};
+
+template <typename Container>
+void release_container(Container &container) {
+  container.clear();
+  Container().swap(container);
+}
 
 constexpr int cube_corner_id(int x, int y, int z) {
   return x * 4 + y * 2 + z;
@@ -230,12 +243,16 @@ nb::dict remesh_narrow_band(
     throw nb::value_error("project_back must be in [0, 1]");
   }
 
-  const mesh_common::MeshData mesh = mesh_common::load_mesh(vertices, faces);
+  mesh_common::MeshData mesh = mesh_common::load_mesh(vertices, faces);
   if (mesh.faces.empty()) {
     throw nb::value_error("remesh requires at least one face");
   }
+  const int64_t input_vertices = static_cast<int64_t>(mesh.vertices.size());
+  const int64_t input_faces = static_cast<int64_t>(mesh.faces.size());
   nb::gil_scoped_release release;
-  const TriangleBvh bvh(mesh);
+  std::optional<TriangleBvh> bvh;
+  bvh.emplace(mesh);
+  const int64_t bvh_nodes = bvh->node_count();
 
   // AABB, center, padded scale, and isosurface offset (remeshing.py:166-174,100).
   std::array<float, 3> lo{mesh.vertices[0]};
@@ -267,7 +284,7 @@ nb::dict remesh_narrow_band(
         static_cast<float>((ly / denom - 0.5) * scale + center[1]),
         static_cast<float>((lz / denom - 0.5) * scale + center[2]),
     };
-    return std::sqrt(bvh.closest_point(p).distance2);
+    return std::sqrt(bvh->closest_point(p).distance2);
   };
 
   // 1. Narrow band: coarse -> fine subdivision (remeshing.py:103-141).
@@ -325,22 +342,16 @@ nb::dict remesh_narrow_band(
     coords.swap(children);
   }
   if (coords.empty()) {
+    bvh.reset();
+    release_container(mesh.vertices);
+    release_container(mesh.faces);
     nb::gil_scoped_acquire acquire;
     return mesh_common::mesh_result(mesh_common::MeshData{});
   }
-
-  // 2. Voxel lookup at full resolution.
+  const size_t active_voxels_count = coords.size();
   const int64_t R1 = resolution + 1;
-  auto voxel_key = [resolution](int64_t x, int64_t y, int64_t z) {
-    return (x * resolution + y) * resolution + z;
-  };
-  std::unordered_map<int64_t, int64_t> voxel_index;
-  voxel_index.reserve(coords.size() * 2);
-  for (size_t i = 0; i < coords.size(); ++i) {
-    voxel_index[voxel_key(coords[i].x, coords[i].y, coords[i].z)] = static_cast<int64_t>(i);
-  }
 
-  // 3. Precompute the unique signed UDF grid corners in parallel. The map is
+  // 2. Precompute the unique signed UDF grid corners in parallel. The map is
   // immutable while worker threads query it in the dual-contour pass.
   std::unordered_map<int64_t, size_t> corner_index;
   std::vector<int64_t> corner_keys;
@@ -359,8 +370,9 @@ nb::dict remesh_narrow_band(
       }
     }
   }
-  std::vector<double> corner_values(corner_keys.size());
-  parallel_for(corner_keys.size(), [&](size_t begin, size_t end) {
+  const size_t grid_vertices_sampled = corner_keys.size();
+  std::vector<double> corner_values(grid_vertices_sampled);
+  parallel_for(grid_vertices_sampled, [&](size_t begin, size_t end) {
     const int64_t plane = R1 * R1;
     for (size_t index = begin; index < end; ++index) {
       const int64_t key = corner_keys[index];
@@ -376,6 +388,12 @@ nb::dict remesh_narrow_band(
                              eps;
     }
   });
+  release_container(corner_keys);
+  if (project_back == 0.0) {
+    bvh.reset();
+    release_container(mesh.vertices);
+    release_container(mesh.faces);
+  }
   auto udf_corner = [&](int64_t x, int64_t y, int64_t z) -> double {
     const int64_t key = (x * R1 + y) * R1 + z;
     const auto it = corner_index.find(key);
@@ -390,8 +408,12 @@ nb::dict remesh_narrow_band(
   //    inside ambiguous cells. Build a contour graph from shared-face pairings
   //    and emit one mean-intersection vertex per graph component.
   std::vector<CellDualData> cell_duals(coords.size());
+  std::vector<std::array<double, 3>> cell_first_pos(coords.size());
+  std::mutex overflow_mutex;
+  std::vector<OverflowDualPosition> overflow_positions;
   std::vector<std::array<int, 3>> crossing(coords.size());
   parallel_for(coords.size(), [&](size_t begin, size_t end) {
+    std::vector<OverflowDualPosition> local_overflow;
     for (size_t i = begin; i < end; ++i) {
       const int64_t vx = coords[i].x;
       const int64_t vy = coords[i].y;
@@ -528,16 +550,31 @@ nb::dict remesh_narrow_band(
         }
         counts[static_cast<size_t>(component)] += 1;
       }
-      for (int component = 0; component < cell.component_count; ++component) {
+      for (int component = 0; component < static_cast<int>(cell.component_count); ++component) {
         const double denominator = static_cast<double>(std::max(1, counts[static_cast<size_t>(component)]));
-        for (int axis = 0; axis < 3; ++axis) {
-          cell.positions[static_cast<size_t>(component)][static_cast<size_t>(axis)] =
-              sums[static_cast<size_t>(component)][static_cast<size_t>(axis)] / denominator;
+        const std::array<double, 3> pos{
+            sums[static_cast<size_t>(component)][0] / denominator,
+            sums[static_cast<size_t>(component)][1] / denominator,
+            sums[static_cast<size_t>(component)][2] / denominator,
+        };
+        if (component == 0) {
+          cell_first_pos[i] = pos;
+        } else {
+          local_overflow.push_back(OverflowDualPosition{i, static_cast<int8_t>(component), pos});
         }
       }
       crossing[i] = flags;
     }
+    if (!local_overflow.empty()) {
+      std::lock_guard<std::mutex> lock(overflow_mutex);
+      overflow_positions.insert(
+          overflow_positions.end(),
+          local_overflow.begin(),
+          local_overflow.end());
+    }
   });
+  release_container(corner_index);
+  release_container(corner_values);
 
   std::vector<int64_t> cell_vertex_offsets(coords.size() + 1, 0);
   int64_t split_dual_cells = 0;
@@ -546,20 +583,34 @@ nb::dict remesh_narrow_band(
         cell_vertex_offsets[index] + static_cast<int64_t>(cell_duals[index].component_count);
     split_dual_cells += cell_duals[index].component_count > 1 ? 1 : 0;
   }
-  std::vector<std::array<double, 3>> dual(static_cast<size_t>(cell_vertex_offsets.back()));
+  const size_t dual_vertices_before_compaction = static_cast<size_t>(cell_vertex_offsets.back());
+  std::vector<std::array<double, 3>> dual(dual_vertices_before_compaction);
   parallel_for(cell_duals.size(), [&](size_t begin, size_t end) {
     for (size_t cell_index = begin; cell_index < end; ++cell_index) {
-      for (int component = 0; component < cell_duals[cell_index].component_count; ++component) {
-        dual[static_cast<size_t>(cell_vertex_offsets[cell_index] + component)] =
-            cell_duals[cell_index].positions[static_cast<size_t>(component)];
+      if (cell_duals[cell_index].component_count > 0) {
+        dual[static_cast<size_t>(cell_vertex_offsets[cell_index])] = cell_first_pos[cell_index];
       }
     }
   });
+  for (const auto &entry : overflow_positions) {
+    dual[static_cast<size_t>(cell_vertex_offsets[entry.cell_index] + entry.component)] = entry.position;
+  }
+  release_container(cell_first_pos);
+  release_container(overflow_positions);
 
-  // 5. Connectivity: each crossed edge -> quad of its 4 neighbor voxels'
-  //    dual vertices -> 2 triangles (remeshing.py:191-233). Winding follows the
-  //    CuMesh crossing-sign tables. Select the split with the stronger adjacent
+  // 5. Connectivity: build voxel lookup after corner maps are freed, then emit
+  //    each crossed edge -> quad of its 4 neighbor voxels' dual vertices ->
+  //    2 triangles (remeshing.py:191-233). Winding follows the CuMesh
+  //    crossing-sign tables. Select the split with the stronger adjacent
   //    triangle-normal alignment, which is the intended reference criterion.
+  auto voxel_key = [resolution](int64_t x, int64_t y, int64_t z) {
+    return (x * resolution + y) * resolution + z;
+  };
+  std::unordered_map<int64_t, int64_t> voxel_index;
+  voxel_index.reserve(coords.size() * 2);
+  for (size_t i = 0; i < coords.size(); ++i) {
+    voxel_index[voxel_key(coords[i].x, coords[i].y, coords[i].z)] = static_cast<int64_t>(i);
+  }
   std::vector<std::array<int64_t, 3>> faces_out;
   int64_t split_1_quads = 0;
   int64_t split_2_quads = 0;
@@ -634,6 +685,11 @@ nb::dict remesh_narrow_band(
       }
     }
   }
+  release_container(voxel_index);
+  release_container(crossing);
+  release_container(cell_duals);
+  release_container(cell_vertex_offsets);
+  release_container(coords);
 
   // 6. Lattice -> world; optional project-back onto the original surface.
   mesh_common::MeshData out;
@@ -647,7 +703,7 @@ nb::dict remesh_narrow_band(
           static_cast<float>((d[2] / R - 0.5) * scale + center[2]),
       };
       if (project_back > 0.0) {
-        const ClosestPointResult cp = bvh.closest_point(world);
+        const ClosestPointResult cp = bvh->closest_point(world);
         for (int axis = 0; axis < 3; ++axis) {
           world[static_cast<size_t>(axis)] -=
               static_cast<float>(project_back) * (world[static_cast<size_t>(axis)] - cp.point[static_cast<size_t>(axis)]);
@@ -656,12 +712,19 @@ nb::dict remesh_narrow_band(
       out.vertices[index] = world;
     }
   });
+  release_container(dual);
+  bvh.reset();
+  release_container(mesh.vertices);
+  release_container(mesh.faces);
   out.faces = std::move(faces_out);
+  release_container(faces_out);
 
   const int64_t manifold_repair_vertices_added = repair_nonmanifold ? repair_non_manifold_edges(out) : 0;
 
   int64_t unreferenced_removed = 0;
   const mesh_common::MeshData compacted = mesh_common::compact_mesh(out, &unreferenced_removed);
+  release_container(out.vertices);
+  release_container(out.faces);
 
   nb::gil_scoped_acquire acquire;
   nb::dict result = mesh_common::mesh_result(compacted);
@@ -676,19 +739,19 @@ nb::dict remesh_narrow_band(
   stats["project_back"] = project_back;
   stats["eps"] = eps;
   stats["scale"] = scale;
-  stats["active_voxels"] = static_cast<int64_t>(coords.size());
-  stats["grid_vertices_sampled"] = static_cast<int64_t>(corner_values.size());
+  stats["active_voxels"] = static_cast<int64_t>(active_voxels_count);
+  stats["grid_vertices_sampled"] = static_cast<int64_t>(grid_vertices_sampled);
   stats["dual_contour_topology"] = "shared-face-contour-graph-component-split";
   stats["split_dual_cells"] = split_dual_cells;
-  stats["dual_vertices_before_compaction"] = static_cast<int64_t>(dual.size());
+  stats["dual_vertices_before_compaction"] = static_cast<int64_t>(dual_vertices_before_compaction);
   stats["quad_split_strategy"] = "max-adjacent-face-normal-alignment";
   stats["quad_split_1_quads"] = split_1_quads;
   stats["quad_split_2_quads"] = split_2_quads;
-  stats["cpu_workers"] = static_cast<int64_t>(native_worker_count(std::max(coords.size(), corner_values.size())));
+  stats["cpu_workers"] = static_cast<int64_t>(native_worker_count(std::max(active_voxels_count, grid_vertices_sampled)));
   stats["manifold_repair_vertices_added"] = manifold_repair_vertices_added;
-  stats["bvh_nodes"] = bvh.node_count();
-  stats["input_vertices"] = static_cast<int64_t>(mesh.vertices.size());
-  stats["input_faces"] = static_cast<int64_t>(mesh.faces.size());
+  stats["bvh_nodes"] = bvh_nodes;
+  stats["input_vertices"] = input_vertices;
+  stats["input_faces"] = input_faces;
   stats["output_vertices"] = static_cast<int64_t>(compacted.vertices.size());
   stats["output_faces"] = static_cast<int64_t>(compacted.faces.size());
   result["stats"] = stats;
