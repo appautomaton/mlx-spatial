@@ -8,6 +8,7 @@ from mlx_spatial.mlx_memory import (
     mlx_memory_snapshot,
     mlx_total_memory_bytes,
     reset_mlx_peak_memory,
+    set_mlx_cache_limit,
     should_persist_decoded_ovoxel_artifacts,
 )
 
@@ -89,27 +90,33 @@ def test_mlx_total_memory_bytes_reports_memory_under_cpu_default_device():
         assert total is not None and total > 0
 
 
-def test_should_persist_decoded_ovoxel_artifacts_auto_threshold(monkeypatch):
+def test_should_persist_decoded_ovoxel_artifacts_disabled_by_default_across_ram_tiers(monkeypatch):
     gib = 1024**3
     assert IN_MEMORY_OVOXEL_MIN_MEMORY_BYTES == 64 * gib
 
-    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 128 * gib)
-    assert should_persist_decoded_ovoxel_artifacts() is False
-    assert should_persist_decoded_ovoxel_artifacts(True) is True
-    assert should_persist_decoded_ovoxel_artifacts(False) is False
-
-    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * gib + 1)
-    assert should_persist_decoded_ovoxel_artifacts() is False
-
-    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * gib)
-    assert should_persist_decoded_ovoxel_artifacts() is True
-    assert should_persist_decoded_ovoxel_artifacts(False) is False
-
-    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 32 * gib)
-    assert should_persist_decoded_ovoxel_artifacts() is True
-
-    monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: None)
-    assert should_persist_decoded_ovoxel_artifacts() is True
+    for total_ram in (128 * gib, 64 * gib + 1, 64 * gib, 32 * gib, 16 * gib, None):
+        monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda value=total_ram: value)
+        assert should_persist_decoded_ovoxel_artifacts() is False
+        assert should_persist_decoded_ovoxel_artifacts(None) is False
+        assert should_persist_decoded_ovoxel_artifacts(False) is False
+        assert should_persist_decoded_ovoxel_artifacts(True) is True
 
     with pytest.raises(ValueError, match="min_in_memory_bytes must be non-negative"):
         should_persist_decoded_ovoxel_artifacts(min_in_memory_bytes=-1)
+
+
+def test_set_mlx_cache_limit_delegates_and_validates(monkeypatch):
+    seen: list[int] = []
+
+    def fake_set_cache_limit(limit: int) -> int:
+        seen.append(limit)
+        return 4096
+
+    monkeypatch.setattr(mx, "set_cache_limit", fake_set_cache_limit, raising=False)
+    assert set_mlx_cache_limit(1024) == 4096
+    assert seen == [1024]
+
+    with pytest.raises(ValueError, match="limit_bytes must be a non-negative integer"):
+        set_mlx_cache_limit(-1)
+    with pytest.raises(ValueError, match="limit_bytes must be a non-negative integer"):
+        set_mlx_cache_limit(True)

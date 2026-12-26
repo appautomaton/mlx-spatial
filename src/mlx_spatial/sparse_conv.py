@@ -150,7 +150,7 @@ def sparse_conv_map_vectorized(
         raise ValueError("coordinates must be inside shape bounds")
     if np.unique(coords, axis=0).shape[0] != coords.shape[0]:
         raise ValueError("coordinates must not contain duplicates")
-    offsets = np.array(kernel_offsets(kernel_size).tolist(), dtype=np.int64)
+    offsets = np.asarray(kernel_offsets(kernel_size), dtype=np.int64)
     chunk_size = int(row_chunk_size)
     if chunk_size <= 0:
         raise ValueError("row_chunk_size must be positive")
@@ -161,9 +161,10 @@ def sparse_conv_map_vectorized(
     flat_coords = coords @ strides
     order = np.argsort(flat_coords)
     sorted_flat = flat_coords[order]
+    order_i32 = order.astype(np.int32, copy=False)
 
     rows: list[np.ndarray] = []
-    kernel_indices = np.arange(offsets.shape[0], dtype=np.int64)
+    kernel_indices = np.arange(offsets.shape[0], dtype=np.int32)
     for start in range(0, coords.shape[0], chunk_size):
         end = min(start + chunk_size, coords.shape[0])
         targets = coords[start:end]
@@ -178,14 +179,14 @@ def sparse_conv_map_vectorized(
         if not np.any(valid):
             continue
 
-        target_indices = np.broadcast_to(np.arange(start, end, dtype=np.int64)[:, None], valid.shape)[valid]
-        source_indices = order[safe_positions[valid]]
+        target_indices = np.broadcast_to(np.arange(start, end, dtype=np.int32)[:, None], valid.shape)[valid]
+        source_indices = order_i32[safe_positions[valid]]
         selected_kernel_indices = np.broadcast_to(kernel_indices[None, :], valid.shape)[valid]
         rows.append(np.stack((target_indices, source_indices, selected_kernel_indices), axis=1))
 
     if not rows:
         return mx.array([], dtype=mx.int32).reshape((0, 3))
-    return mx.array(np.concatenate(rows, axis=0).astype(np.int32, copy=False), dtype=mx.int32).reshape((-1, 3))
+    return mx.array(np.concatenate(rows, axis=0), dtype=mx.int32).reshape((-1, 3))
 
 
 def gather_sparse_features(source_features: mx.array, map_rows: mx.array) -> mx.array:
@@ -330,17 +331,20 @@ def weighted_sparse_conv_chunked(
     if int(map_rows.shape[0]) == 0:
         return mx.zeros((count, out_channels), dtype=kernel_weights.dtype)
 
-    row_array = np.array(map_rows, dtype=np.int64)
-    if np.any((row_array[:, 0] < 0) | (row_array[:, 0] >= count)):
+    row_array = np.asarray(map_rows)
+    if int(row_array[:, 0].min()) < 0 or int(row_array[:, 0].max()) >= count:
         raise ValueError("map_rows target_index is out of bounds")
-    if np.any((row_array[:, 1] < 0) | (row_array[:, 1] >= source_count)):
+    if int(row_array[:, 1].min()) < 0 or int(row_array[:, 1].max()) >= source_count:
         raise ValueError("map_rows source_index is out of bounds")
-    if np.any((row_array[:, 2] < 0) | (row_array[:, 2] >= kernel_count)):
+    if int(row_array[:, 2].min()) < 0 or int(row_array[:, 2].max()) >= kernel_count:
         raise ValueError("map_rows kernel_index is out of bounds")
+    if row_array.dtype != np.int32:
+        row_array = row_array.astype(np.int32, copy=False)
 
     accumulated = mx.zeros((count, out_channels), dtype=mx.float32)
     source_float = source_features.astype(mx.float32)
     weights_float = kernel_weights.astype(mx.float32)
+    mx.eval(source_float, weights_float)
     for kernel_index in range(kernel_count):
         selected = row_array[row_array[:, 2] == kernel_index]
         for start in range(0, selected.shape[0], chunk_size):
