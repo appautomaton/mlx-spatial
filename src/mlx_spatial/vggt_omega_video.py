@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+import logging
 import math
 from pathlib import Path
 import shutil
@@ -23,7 +24,73 @@ from .vggt_omega_preprocess import (
 )
 
 VGGT_OMEGA_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+DEFAULT_VIDEO_MAX_FRAMES = 300
+_MAX_UNBOUNDED_INITIAL_CAPACITY = 512
 _MAX_STDERR_BYTES = 65_536
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_video_max_frames(max_frames: int | None) -> tuple[int | None, str]:
+    """Resolve `max_frames` into `(effective_limit, policy)` for video ingestion.
+
+    - `None` -> `(DEFAULT_VIDEO_MAX_FRAMES, "default_cap")`
+    - `0` -> `(None, "unlimited")`
+    - `> 0` -> `(int(max_frames), "explicit_cap")`
+    """
+
+    if max_frames is None:
+        return (DEFAULT_VIDEO_MAX_FRAMES, "default_cap")
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 0:
+        raise ValueError(
+            f"max_frames must be a non-negative integer when set (pass 0 for unlimited), got {max_frames!r}"
+        )
+    if max_frames == 0:
+        return (None, "unlimited")
+    return (int(max_frames), "explicit_cap")
+
+
+def _estimate_video_frame_capacity(
+    info: VggtOmegaVideoInfo,
+    *,
+    video_fps: float | None,
+    stride: int,
+    effective_max_frames: int | None,
+    start_sec: float | None,
+    end_sec: float | None,
+) -> int:
+    clip_duration: float | None = None
+    if start_sec is not None and end_sec is not None:
+        clip_duration = max(0.0, end_sec - start_sec)
+    elif end_sec is not None:
+        clip_duration = min(end_sec, info.duration_s) if info.duration_s is not None else end_sec
+    elif start_sec is not None:
+        if info.duration_s is not None:
+            clip_duration = max(0.0, info.duration_s - start_sec)
+    else:
+        clip_duration = info.duration_s
+
+    est_raw: int | None = None
+    if video_fps is not None and clip_duration is not None:
+        est_raw = max(1, math.ceil(clip_duration * video_fps) + 1)
+    elif (
+        start_sec is None
+        and end_sec is None
+        and video_fps is None
+        and info.frame_count_est is not None
+    ):
+        est_raw = info.frame_count_est
+    elif clip_duration is not None and info.fps is not None:
+        est_raw = max(1, math.ceil(clip_duration * info.fps) + 1)
+
+    est_frames = max(1, math.ceil(est_raw / stride)) if est_raw is not None else None
+    if effective_max_frames is not None and est_frames is not None:
+        return min(effective_max_frames, est_frames)
+    if effective_max_frames is not None:
+        return min(effective_max_frames, 32)
+    if est_frames is not None:
+        return min(est_frames, _MAX_UNBOUNDED_INITIAL_CAPACITY)
+    return 32
 
 
 class VggtOmegaVideoDependencyError(RuntimeError):
@@ -316,19 +383,22 @@ def load_and_preprocess_vggt_omega_video(
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
 ) -> VggtOmegaPreprocessedInput:
-    """Stream video frames from `ffmpeg` directly into RAM with O(1) raw-frame memory.
+    """Stream video frames from `ffmpeg` directly into RAM with bounded ingest memory.
 
-    Never writes extracted frames to SSD. Applies the exact same aspect-ratio center crop
-    and Pillow bicubic patch-aligned resize as `load_and_preprocess_vggt_omega_images`.
-    `frame_timestamps_s` records nominal uniform sampling grid timestamps (`start_sec + idx * stride / eff_fps`).
+    Never writes extracted frames to SSD. Defaults to `DEFAULT_VIDEO_MAX_FRAMES` when
+    `max_frames is None`; pass `max_frames=0` for unlimited decoding. Streams resized
+    frames directly into a single pre-allocated `float32` NHWC buffer without retaining
+    a parallel `uint8` frame list, applying the exact same aspect-ratio center crop and
+    Pillow bicubic patch-aligned resize as `load_and_preprocess_vggt_omega_images`.
+    `frame_timestamps_s` records nominal uniform sampling grid timestamps
+    (`start_sec + idx * stride / eff_fps`).
     """
 
     if video_fps is not None and (not math.isfinite(video_fps) or video_fps <= 0.0):
         raise ValueError(f"video_fps must be finite and positive when set, got {video_fps}")
     if stride <= 0:
         raise ValueError(f"stride must be positive, got {stride}")
-    if max_frames is not None and max_frames <= 0:
-        raise ValueError(f"max_frames must be positive when set, got {max_frames}")
+    effective_max_frames, max_frames_policy = resolve_video_max_frames(max_frames)
     if start_sec is not None and (not math.isfinite(start_sec) or start_sec < 0.0):
         raise ValueError(f"start_sec must be finite and non-negative when set, got {start_sec}")
     if end_sec is not None and (not math.isfinite(end_sec) or end_sec <= 0.0):
@@ -341,6 +411,12 @@ def load_and_preprocess_vggt_omega_video(
         raise FileNotFoundError(f"VGGT-Omega video file not found: {path}")
     if path.is_dir():
         raise ValueError(f"expected a video file, got directory: {path}")
+
+    if max_frames_policy == "unlimited":
+        logger.info(
+            "VGGT-Omega video ingestion running with unlimited frames (max_frames=0) for %s",
+            path,
+        )
 
     resolved_ffmpeg, resolved_ffprobe = resolve_ffmpeg_binaries(
         ffmpeg_bin=ffmpeg_bin,
@@ -388,14 +464,25 @@ def load_and_preprocess_vggt_omega_video(
     if vf_parts:
         cmd.extend(["-vf", ",".join(vf_parts)])
     cmd.extend(["-fps_mode", "passthrough"])
-    if max_frames is not None:
-        cmd.extend(["-frames:v", str(max_frames)])
+    if effective_max_frames is not None:
+        cmd.extend(["-frames:v", str(effective_max_frames)])
     cmd.extend(["-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
 
     frame_bytes = stream_w * stream_h * 3
     raw_buf = bytearray(frame_bytes)
     raw_view = memoryview(raw_buf)
-    frames_u8: list[np.ndarray | None] = []
+    initial_cap = _estimate_video_frame_capacity(
+        info,
+        video_fps=video_fps,
+        stride=stride,
+        effective_max_frames=effective_max_frames,
+        start_sec=start_sec,
+        end_sec=end_sec,
+    )
+    images_nhwc: np.ndarray | None = None
+    capacity = 0
+    num_frames = 0
+    scale_u8 = np.float32(1.0 / 255.0)
     stderr_chunks: list[bytes] = []
     stderr_total = 0
 
@@ -451,8 +538,20 @@ def load_and_preprocess_vggt_omega_video(
             if needs_crop:
                 pil_img = pil_img.crop(crop_box)
             resized = pil_img.resize((target_w, target_h), Image.Resampling.BICUBIC)
-            frames_u8.append(np.asarray(resized, dtype=np.uint8).copy())
-            if max_frames is not None and len(frames_u8) >= max_frames:
+            if images_nhwc is None:
+                capacity = max(1, initial_cap)
+                images_nhwc = np.empty((capacity, target_h, target_w, 3), dtype=np.float32)
+            elif num_frames >= capacity:
+                new_cap = capacity + max(16, capacity // 2)
+                if effective_max_frames is not None:
+                    new_cap = min(effective_max_frames, new_cap)
+                images_nhwc.resize((new_cap, target_h, target_w, 3), refcheck=False)
+                capacity = new_cap
+            # Stream straight into pre-allocated float32 NHWC without holding a parallel uint8 list.
+            images_nhwc[num_frames] = np.asarray(resized, dtype=np.uint8)
+            images_nhwc[num_frames] *= scale_u8
+            num_frames += 1
+            if effective_max_frames is not None and num_frames >= effective_max_frames:
                 stopped_early = True
                 break
     finally:
@@ -479,21 +578,20 @@ def load_and_preprocess_vggt_omega_video(
             f"ffmpeg failed decoding {path} (exit {proc.returncode}): {stderr_text or 'unknown error'}"
         )
 
-    num_frames = len(frames_u8)
-    if num_frames == 0:
+    if num_frames == 0 or images_nhwc is None:
         detail = f": {stderr_text}" if stderr_text else ""
         raise ValueError(f"no video frames decoded from {path}{detail}")
 
-    # Convert compact uint8 frames into a single pre-allocated float32 NHWC batch without 2x peak.
-    images_nhwc = np.empty((num_frames, target_h, target_w, 3), dtype=np.float32)
-    scale_u8 = np.float32(1.0 / 255.0)
-    for idx in range(num_frames):
-        frame_arr = frames_u8[idx]
-        assert frame_arr is not None
-        frame_f32 = frame_arr.astype(np.float32)
-        frame_f32 *= scale_u8
-        images_nhwc[idx] = frame_f32
-        frames_u8[idx] = None
+    if num_frames < capacity:
+        images_nhwc.resize((num_frames, target_h, target_w, 3), refcheck=False)
+
+    if max_frames_policy == "default_cap" and stopped_early:
+        logger.warning(
+            "VGGT-Omega video ingestion reached default frame cap (%d frames) for %s; "
+            "pass max_frames=0 (--max-frames 0) for unlimited decoding.",
+            effective_max_frames,
+            path,
+        )
 
     valid_masks = np.ones((num_frames, target_h, target_w), dtype=np.bool_)
     safe_name = _safe_video_label(path.name)
@@ -526,6 +624,7 @@ def load_and_preprocess_vggt_omega_video(
 
 
 __all__ = [
+    "DEFAULT_VIDEO_MAX_FRAMES",
     "VGGT_OMEGA_VIDEO_EXTENSIONS",
     "VggtOmegaVideoDependencyError",
     "VggtOmegaVideoInfo",
@@ -534,4 +633,5 @@ __all__ = [
     "probe_vggt_omega_video",
     "resolve_ffmpeg_binaries",
     "resolve_vggt_omega_input_source",
+    "resolve_video_max_frames",
 ]

@@ -69,6 +69,7 @@ from .vggt_omega_video import (
     load_and_preprocess_vggt_omega_video,
     resolve_ffmpeg_binaries,
     resolve_vggt_omega_input_source,
+    resolve_video_max_frames,
 )
 
 
@@ -129,16 +130,22 @@ class VggtOmegaTrace:
     window_overlap: int | None = None
     window_count: int = 1
     window_alignments: tuple[VggtOmegaWindowAlignment, ...] = ()
+    staged_unload_events: tuple[str, ...] = ()
+    video_max_frames: int | None = None
+    video_max_frames_policy: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
             "precision": self.precision,
             "group_size": self.group_size,
             "staged_unload": self.staged_unload,
+            "staged_unload_events": list(self.staged_unload_events),
             "quantized_tensor_count": self.quantized_tensor_count,
             "exempt_prefixes": list(self.exempt_prefixes),
             "fp32_prefixes": list(self.fp32_prefixes),
             "source_type": self.source_type,
+            "video_max_frames": self.video_max_frames,
+            "video_max_frames_policy": self.video_max_frames_policy,
             "frame_count": self.frame_count,
             "processed_size_hw": list(self.processed_size_hw),
             "patch_grid": list(self.patch_grid),
@@ -249,7 +256,7 @@ class VggtOmegaInferencePipeline:
         frames_chunk_size: int = 2,
         pixel_center_offset: float = 0.5,
         output_dir: str | Path | None = None,
-        export_npz: bool = True,
+        export_npz: bool = False,
         export_ply: bool = True,
         export_glb: bool = True,
         frustum_scale: float = 0.05,
@@ -292,6 +299,12 @@ class VggtOmegaInferencePipeline:
             )
         if video_fps is not None and (not math.isfinite(video_fps) or video_fps <= 0.0):
             raise ValueError(f"video_fps must be finite and positive when set, got {video_fps}")
+        if max_frames is not None and (
+            isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 0
+        ):
+            raise ValueError(
+                f"max_frames must be a non-negative integer when set (pass 0 for unlimited), got {max_frames!r}"
+            )
         if start_sec is not None and (not math.isfinite(start_sec) or start_sec < 0.0):
             raise ValueError(f"start_sec must be finite and non-negative when set, got {start_sec}")
         if end_sec is not None and (not math.isfinite(end_sec) or end_sec <= 0.0):
@@ -422,10 +435,13 @@ class VggtOmegaInferencePipeline:
 
             # Stage 1: Image or zero-SSD video discovery & streaming preprocessing (CPU / NumPy)
             t0 = perf_counter()
+            video_max_frames: int | None = None
+            video_max_frames_policy: str | None = None
             if isinstance(inputs, VggtOmegaPreprocessedInput):
                 preprocessed = inputs
             elif input_kind == "video":
                 assert video_path is not None
+                video_max_frames, video_max_frames_policy = resolve_video_max_frames(max_frames)
                 preprocessed = load_and_preprocess_vggt_omega_video(
                     video_path,
                     image_resolution=image_resolution,
@@ -439,13 +455,14 @@ class VggtOmegaInferencePipeline:
                     exif_transpose=exif_transpose,
                 )
             else:
+                image_max_frames = None if max_frames == 0 else max_frames
                 preprocessed = load_and_preprocess_vggt_omega_images(
                     inputs,
                     image_resolution=image_resolution,
                     mode=mode,
                     patch_size=config.patch_size,
                     stride=stride,
-                    max_frames=max_frames,
+                    max_frames=image_max_frames,
                     exif_transpose=exif_transpose,
                 )
             stage_timings_s["preprocess"] = perf_counter() - t0
@@ -471,6 +488,10 @@ class VggtOmegaInferencePipeline:
             cam_reg_tokens_np: np.ndarray | None = None
             final_tokens_np: np.ndarray | None = None
             window_alignments: list[VggtOmegaWindowAlignment] = []
+            staged_unload_events: list[str] = []
+            aggregator: VggtOmegaAggregator | None = None
+            camera_head: VggtOmegaCameraHead | None = None
+            dense_head: VggtOmegaDenseHead | None = None
             try:
                 if len(windows) == 1:
                     t0 = perf_counter()
@@ -511,7 +532,8 @@ class VggtOmegaInferencePipeline:
 
                     if self.staged_unload:
                         self._aggregator = None
-                        del aggregator
+                        aggregator = None
+                        staged_unload_events.append("aggregator")
                     del agg_out
                     clear_mlx_cache()
 
@@ -543,8 +565,9 @@ class VggtOmegaInferencePipeline:
 
                     if self.staged_unload:
                         self._camera_head = None
-                        del camera_head
+                        camera_head = None
                         clear_mlx_cache()
+                        staged_unload_events.append("camera_head")
 
                     # Stage 3b: Load & run DenseHead in float32, streaming chunks straight to NumPy
                     t0 = perf_counter()
@@ -572,7 +595,8 @@ class VggtOmegaInferencePipeline:
 
                     if self.staged_unload:
                         self._dense_head = None
-                        del dense_head
+                        dense_head = None
+                        staged_unload_events.append("dense_head")
                     clear_mlx_cache()
                     memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict(
                         include_cache=True
@@ -591,7 +615,10 @@ class VggtOmegaInferencePipeline:
                     )
                     stage_timings_s["unproject"] = perf_counter() - t0
                 else:
-                    # Multi-window Sim(3) mode: keep weights resident across windows, unload once after.
+                    # Multi-window Sim(3) mode:
+                    # 1) Load aggregator first and encode DINOv3 patches once in disjoint chunks.
+                    # 2) Under staged_unload=True, immediately drop patch_embed before loading heads.
+                    # 3) Free consumed patch_tokens chunks and per-window cached_tokens between windows.
                     t0 = perf_counter()
                     aggregator = self._ensure_aggregator(stream_source, config)
                     stage_timings_s["load_aggregator"] = perf_counter() - t0
@@ -599,6 +626,41 @@ class VggtOmegaInferencePipeline:
                     memory_snapshots["after_load_aggregator"] = mlx_memory_snapshot().as_dict(
                         include_cache=True
                     )
+
+                    assert window_size is not None and resolved_window_overlap is not None
+                    num_frames = preprocessed.frame_count
+                    patch_chunk_size = _resolve_patch_chunk_size(
+                        window_size,
+                        resolved_window_overlap,
+                        frame_batch_size,
+                    )
+
+                    t0 = perf_counter()
+                    patch_chunks: list[tuple[int, int, mx.array] | None] = []
+                    patch_grid = preprocessed.patch_grid
+                    image_size_hw = preprocessed.processed_size
+                    for c_start in range(0, num_frames, patch_chunk_size):
+                        c_end = min(num_frames, c_start + patch_chunk_size)
+                        chunk_tokens, patch_grid, image_size_hw, _ = aggregator.encode_patches(
+                            preprocessed.images_nhwc[c_start:c_end],
+                            eval_interval=eval_interval,
+                            frame_batch_size=frame_batch_size,
+                        )
+                        patch_chunks.append((c_start, c_end, chunk_tokens))
+                    stage_timings_s["patch_embed"] = perf_counter() - t0
+                    memory_snapshots["after_patch_embed"] = mlx_memory_snapshot().as_dict(
+                        include_cache=True
+                    )
+
+                    if self.staged_unload:
+                        # Release DINOv3 patch_embed weights before loading camera_head / dense_head.
+                        self._aggregator = None
+                        _unload_aggregator_patch_embed(aggregator)
+                        clear_mlx_cache()
+                        staged_unload_events.append("patch_embed")
+                        memory_snapshots["after_unload_patch_embed"] = mlx_memory_snapshot().as_dict(
+                            include_cache=True
+                        )
 
                     t0 = perf_counter()
                     camera_head = self._ensure_camera_head(stream_source, config)
@@ -616,19 +678,6 @@ class VggtOmegaInferencePipeline:
                         include_cache=True
                     )
 
-                    # Run frame-independent DINOv3 patch_embed ONCE across all S frames.
-                    t0 = perf_counter()
-                    patch_tokens, patch_grid, image_size_hw, _ = aggregator.encode_patches(
-                        preprocessed.images_nhwc,
-                        eval_interval=eval_interval,
-                        frame_batch_size=frame_batch_size,
-                    )
-                    stage_timings_s["patch_embed"] = perf_counter() - t0
-                    memory_snapshots["after_patch_embed"] = mlx_memory_snapshot().as_dict(
-                        include_cache=True
-                    )
-
-                    num_frames = preprocessed.frame_count
                     proc_h, proc_w = preprocessed.processed_size
                     pose_enc_np = np.empty((num_frames, 9), dtype=np.float32)
                     extrinsics = np.empty((num_frames, 3, 4), dtype=np.float32)
@@ -644,22 +693,35 @@ class VggtOmegaInferencePipeline:
                     stitch_s = 0.0
                     align_edge_rtol = 0.03 if edge_rtol is None else float(edge_rtol)
                     prev_end = 0
+                    freed_patch_chunks = False
 
                     for win_idx, (w_start, w_end) in enumerate(windows):
+                        next_w_start = (
+                            windows[win_idx + 1][0]
+                            if (win_idx + 1) < len(windows)
+                            else num_frames
+                        )
                         t0 = perf_counter()
+                        window_patch_tokens = _slice_patch_chunks(patch_chunks, w_start, w_end)
                         agg_out = aggregator.forward_from_patches(
-                            patch_tokens[:, w_start:w_end, :, :],
+                            window_patch_tokens,
                             patch_grid=patch_grid,
                             image_size_hw=image_size_hw,
                             eval_interval=eval_interval,
                             frame_batch_size=frame_batch_size,
                         )
-                        cached_tokens = agg_out.cached_tokens
+                        window_cached_tokens = agg_out.cached_tokens
+                        del agg_out, window_patch_tokens
+                        released_now = _release_consumed_patch_chunks(patch_chunks, next_w_start)
+                        if released_now > 0:
+                            freed_patch_chunks = True
+                            if self.staged_unload:
+                                clear_mlx_cache()
                         agg_s += perf_counter() - t0
 
                         t0 = perf_counter()
                         pose_enc_mx = camera_head.forward(
-                            cached_tokens,
+                            window_cached_tokens,
                             patch_token_start=config.patch_token_start,
                         )
                         mx.eval(pose_enc_mx)
@@ -669,14 +731,14 @@ class VggtOmegaInferencePipeline:
 
                         t0 = perf_counter()
                         depth_batch, conf_batch = dense_head.forward_numpy(
-                            cached_tokens,
+                            window_cached_tokens,
                             image_size_hw=preprocessed.processed_size,
                             patch_token_start=config.patch_token_start,
                             frames_chunk_size=frames_chunk_size,
                         )
                         depth_w = depth_batch[0]
                         conf_w = conf_batch[0]
-                        del depth_batch, conf_batch, cached_tokens, agg_out
+                        del depth_batch, conf_batch, window_cached_tokens
                         dense_s += perf_counter() - t0
                         clear_mlx_cache()
 
@@ -752,7 +814,7 @@ class VggtOmegaInferencePipeline:
                         prev_end = w_end
                         del pose_enc_w, ext_w, intr_w, depth_w, conf_w
 
-                    del patch_tokens
+                    del patch_chunks
                     stage_timings_s["aggregator"] = agg_s
                     stage_timings_s["camera_head"] = cam_s
                     stage_timings_s["dense_head"] = dense_s
@@ -762,7 +824,14 @@ class VggtOmegaInferencePipeline:
                         include_cache=True
                     )
                     if self.staged_unload:
+                        if freed_patch_chunks:
+                            staged_unload_events.append("patch_tokens_chunks")
+                        staged_unload_events.append("window_cached_tokens")
+                        aggregator = None
+                        camera_head = None
+                        dense_head = None
                         self.unload()
+                        staged_unload_events.extend(("aggregator", "camera_head", "dense_head"))
                     else:
                         clear_mlx_cache()
                     memory_snapshots["after_cleanup"] = mlx_memory_snapshot().as_dict(
@@ -770,6 +839,9 @@ class VggtOmegaInferencePipeline:
                     )
             except Exception:
                 if self.staged_unload:
+                    aggregator = None
+                    camera_head = None
+                    dense_head = None
                     self.unload()
                 else:
                     clear_mlx_cache()
@@ -831,7 +903,7 @@ class VggtOmegaInferencePipeline:
                     intrinsics=intrinsics,
                     depth=depth_np,
                     depth_conf=depth_conf_np,
-                    world_points=world_points,
+                    pixel_center_offset=pixel_center_offset,
                     image_paths=preprocessed.image_paths,
                 )
 
@@ -936,6 +1008,9 @@ class VggtOmegaInferencePipeline:
             window_overlap=resolved_window_overlap,
             window_count=len(windows),
             window_alignments=tuple(window_alignments),
+            staged_unload_events=tuple(staged_unload_events),
+            video_max_frames=video_max_frames,
+            video_max_frames_policy=video_max_frames_policy,
         )
         if output_dir is not None:
             artifacts["trace_json"] = export_vggt_omega_trace_json(
@@ -993,6 +1068,76 @@ class VggtOmegaInferencePipeline:
                 max_tensor_bytes=self.max_tensor_bytes,
             )
         return self._dense_head
+
+
+def _unload_aggregator_patch_embed(aggregator: VggtOmegaAggregator) -> None:
+    """Drop DINOv3 `patch_embed` weights after global patch encoding in staged-unload mode."""
+
+    aggregator.patch_proj_weight_ohwi = None  # type: ignore[assignment]
+    aggregator.patch_proj_bias = None  # type: ignore[assignment]
+    aggregator.patch_cls_token = None  # type: ignore[assignment]
+    aggregator.patch_storage_tokens = None  # type: ignore[assignment]
+    aggregator.patch_rope_periods = None  # type: ignore[assignment]
+    aggregator.patch_blocks = ()
+    aggregator.patch_final_norm_weight = None  # type: ignore[assignment]
+    aggregator.patch_final_norm_bias = None  # type: ignore[assignment]
+
+
+def _resolve_patch_chunk_size(
+    window_size: int,
+    window_overlap: int,
+    frame_batch_size: int | None,
+) -> int:
+    """Resolve disjoint patch-encoding chunk size from the nominal sliding-window stride."""
+
+    window_step = max(1, int(window_size) - int(window_overlap))
+    return (
+        min(frame_batch_size, window_step)
+        if frame_batch_size is not None
+        else window_step
+    )
+
+
+def _slice_patch_chunks(
+    patch_chunks: Sequence[tuple[int, int, mx.array] | None],
+    w_start: int,
+    w_end: int,
+) -> mx.array:
+    """Assemble `(B, w_end - w_start, N_patch, C)` from disjoint encoded patch chunks."""
+
+    parts: list[mx.array] = []
+    for entry in patch_chunks:
+        if entry is None:
+            continue
+        c_start, c_end, arr = entry
+        if c_end <= w_start or c_start >= w_end:
+            continue
+        lo = max(w_start, c_start) - c_start
+        hi = min(w_end, c_end) - c_start
+        parts.append(arr if (lo == 0 and hi == (c_end - c_start)) else arr[:, lo:hi, :, :])
+    if not parts:
+        raise RuntimeError(f"no patch_tokens chunks available for window ({w_start}, {w_end})")
+    window_tokens = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+    if int(window_tokens.shape[1]) != (w_end - w_start):
+        raise RuntimeError(
+            f"assembled patch_tokens frame count {int(window_tokens.shape[1])} "
+            f"does not match window length {w_end - w_start}"
+        )
+    return window_tokens
+
+
+def _release_consumed_patch_chunks(
+    patch_chunks: list[tuple[int, int, mx.array] | None],
+    next_window_start: int,
+) -> int:
+    """Release encoded patch chunks ending at or before `next_window_start`."""
+
+    released = 0
+    for idx, entry in enumerate(patch_chunks):
+        if entry is not None and entry[1] <= next_window_start:
+            patch_chunks[idx] = None
+            released += 1
+    return released
 
 
 def _validate_preprocessed_input(inputs: VggtOmegaPreprocessedInput) -> None:

@@ -590,6 +590,7 @@ class Trellis2InferencePipeline:
         cond_512 = cond_outputs[512]
         cond_1024 = cond_outputs.get(1024)
         completed.append("image-conditioning")
+        clear_mlx_cache()
 
         if cond_512.payload is None:
             return Trellis2ShapeGenerationResult(
@@ -673,6 +674,7 @@ class Trellis2InferencePipeline:
             )
         )
         completed.append("sparse-structure-sampling")
+        clear_mlx_cache()
 
         try:
             sparse_decoder_config = read_sparse_structure_decoder_config(self.root, config.sparse_decoder_config_path)
@@ -714,6 +716,7 @@ class Trellis2InferencePipeline:
                     ),
                 )
             )
+        clear_mlx_cache()
 
         try:
             shape_coordinates, shape_features, shape_detail, final_resolution = _sample_shape_slat_for_pipeline(
@@ -750,6 +753,9 @@ class Trellis2InferencePipeline:
             )
         outputs.append(shape_output)
         completed.append("shape-slat-sampling")
+        if not retain_trace_payloads:
+            del cond_outputs, cond_512, cond_1024, sparse_probe, sparse_decoder_probe
+        clear_mlx_cache()
 
         try:
             shape_decoder_config = read_structured_latent_decoder_config(self.root, config.shape_decoder_config_path)
@@ -774,6 +780,7 @@ class Trellis2InferencePipeline:
                 )
             )
             completed.append("shape-decoder")
+            clear_mlx_cache()
             mesh = flexi_dual_grid_fields_to_mesh(shape_result.coordinates, shape_result.fields, grid_size=final_resolution)
             mesh, hole_stats = fill_flexible_dual_grid_mesh_holes(mesh)
             outputs.append(
@@ -1553,7 +1560,6 @@ class Trellis2InferencePipeline:
                         texture_batch_size=texture_result.batch_size,
                         texture_decode_resolution=texture_result.decode_resolution,
                         texture_voxel_size=texture_result.voxel_size,
-                        shape_subdivisions=shape_result.subdivisions,
                         shape_metadata=shape_metadata,
                         texture_metadata=texture_metadata,
                     )

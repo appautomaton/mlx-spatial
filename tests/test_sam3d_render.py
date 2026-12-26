@@ -1,7 +1,11 @@
 import numpy as np
+import pytest
 
+from mlx_spatial.gs_rasterize import GaussianSplatRenderer
+import mlx_spatial.sam3d_render as sam3d_render
 from mlx_spatial.sam3d_export import SAM3D_SH_C0, postprocess_sam3d_mesh_for_glb
 from mlx_spatial.sam3d_render import (
+    _nearest_neighbor_indices,
     optimize_sam3d_layout_alignment,
     optimize_sam3d_layout_render_and_compare,
     render_sam3d_gaussian_multiview,
@@ -171,3 +175,70 @@ def test_optimize_sam3d_layout_render_and_compare_produces_valid_result():
     assert result.iterations == 32
     assert np.all(np.isfinite(result.transform))
     assert np.all(np.isfinite(result.aligned_points))
+
+
+def test_nearest_neighbor_indices_matches_bruteforce_and_scales_cleanly():
+    rng = np.random.default_rng(123)
+    source = rng.normal(size=(64, 3)).astype(np.float64)
+    target = rng.normal(size=(80, 3)).astype(np.float32)
+
+    indices = _nearest_neighbor_indices(source, target)
+    brute = np.argmin(np.sum((source[:, None, :] - target.astype(np.float64)[None, :, :]) ** 2, axis=-1), axis=1)
+
+    assert indices.dtype == np.int64
+    assert indices.shape == (64,)
+    np.testing.assert_array_equal(indices, brute)
+
+    empty_indices = _nearest_neighbor_indices(np.empty((0, 3), dtype=np.float64), target)
+    assert empty_indices.dtype == np.int64
+    assert empty_indices.shape == (0,)
+
+    with pytest.raises(ValueError):
+        _nearest_neighbor_indices(source[:4], np.empty((0, 3), dtype=np.float32))
+    with pytest.raises(ValueError, match="2D"):
+        _nearest_neighbor_indices(np.array([1.0, 2.0, 3.0]), target)
+    bad_source = source[:4].copy()
+    bad_source[1, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        _nearest_neighbor_indices(bad_source, target)
+    bad_target = target[:4].copy()
+    bad_target[2, 1] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        _nearest_neighbor_indices(source[:4], bad_target)
+
+    large_source = rng.normal(size=(2000, 3)).astype(np.float32)
+    large_target = rng.normal(size=(2000, 3)).astype(np.float32)
+    large_indices = _nearest_neighbor_indices(large_source, large_target)
+    assert large_indices.dtype == np.int64
+    assert large_indices.shape == (2000,)
+    assert int(large_indices.min()) >= 0
+    assert int(large_indices.max()) < large_target.shape[0]
+    sample_brute = np.argmin(
+        np.sum((large_source[:32, None, :].astype(np.float64) - large_target[None, :, :].astype(np.float64)) ** 2, axis=-1),
+        axis=1,
+    )
+    np.testing.assert_array_equal(large_indices[:32], sample_brute)
+
+
+def test_render_sam3d_gaussian_multiview_reuses_single_renderer_across_views(monkeypatch):
+    real_rasterize = sam3d_render.rasterize_gaussians
+    seen_renderers: list[object] = []
+
+    def spy_rasterize(*args, **kwargs):
+        seen_renderers.append(kwargs.get("renderer"))
+        return real_rasterize(*args, **kwargs)
+
+    monkeypatch.setattr(sam3d_render, "rasterize_gaussians", spy_rasterize)
+
+    result = render_sam3d_gaussian_multiview(
+        **_fixture_gaussians(),
+        image_size=(12, 12),
+        view_count=4,
+        camera_radius=2.5,
+        use_metal=False,
+    )
+
+    assert result.rgba.shape == (4, 12, 12, 4)
+    assert len(seen_renderers) == 4
+    assert isinstance(seen_renderers[0], GaussianSplatRenderer)
+    assert all(renderer is seen_renderers[0] for renderer in seen_renderers)

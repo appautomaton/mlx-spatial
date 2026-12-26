@@ -521,6 +521,7 @@ def _flow_euler_guided_prediction(
         return _flow_euler_model_prediction(sample, t, neg_conditioning, config, tensors)
 
     pred_pos = _flow_euler_model_prediction(sample, t, conditioning, config, tensors)
+    mx.eval(pred_pos)
     pred_neg = _flow_euler_model_prediction(sample, t, neg_conditioning, config, tensors)
     pred = guidance_strength * pred_pos + (1.0 - guidance_strength) * pred_neg
     if guidance_rescale <= 0:

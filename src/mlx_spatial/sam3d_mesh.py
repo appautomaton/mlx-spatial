@@ -210,17 +210,21 @@ def estimate_sam3d_flexicubes_bytes(
 ) -> dict[str, int]:
     res = _validate_extraction_resolution(extraction_resolution)
     cube_count = int(res**3)
+    vertex_count = int((res + 1) ** 3)
     surface_count = cube_count if surface_cube_count is None else max(int(surface_cube_count), 0)
     edge_count = surface_count * 12 if surface_edge_count is None else max(int(surface_edge_count), 0)
     max_dual_per_cube = int(_FLEXICUBES_NUM_VD_TABLE.max()) if _FLEXICUBES_NUM_VD_TABLE.size else 0
     max_dual_vertices = surface_count * max_dual_per_cube
     edge_group_entries = max_dual_vertices * 7
+    int32_bytes = np.dtype(np.int32).itemsize
     int64_bytes = np.dtype(np.int64).itemsize
     float32_bytes = np.dtype(np.float32).itemsize
     bool_bytes = np.dtype(bool).itemsize
     color_width = 6 if use_color else 0
     estimate = {
-        "dense_cube_vertex_indices": cube_count * 8 * int64_bytes,
+        "surface_scan_masks": (vertex_count + 2 * cube_count) * bool_bytes,
+        "surface_cube_metadata": surface_count * (3 * int32_bytes + int64_bytes + 8 * bool_bytes),
+        "surface_cube_vertex_indices": surface_count * 8 * int32_bytes,
         "surface_all_edges": surface_count * 12 * 2 * int64_bytes,
         "surface_edge_maps": surface_count * 12 * (2 * int64_bytes + bool_bytes),
         "unique_surface_edges": edge_count * 2 * int64_bytes,
@@ -440,9 +444,18 @@ def get_deformed_sam3d_grid_vertices(v_pos: np.ndarray, deform: np.ndarray, extr
 
 def sam3d_dense_cube_vertex_indices(extraction_resolution: int) -> np.ndarray:
     res = _validate_extraction_resolution(extraction_resolution)
-    cube_coords = _dense_cube_coords(res)
-    corner_coords = cube_coords[:, None, :] + _MESH_CUBE_CORNERS_3D[None, :, :]
-    return _vertex_indices_from_coords(corner_coords.reshape(-1, 3), res + 1).reshape(-1, 8)
+    res_v = res + 1
+    index_dtype = _cube_vertex_index_dtype(res)
+    s_x = index_dtype(res_v * res_v)
+    s_y = index_dtype(res_v)
+    axis = np.arange(res, dtype=index_dtype)
+    base_idx = (
+        axis[:, None, None] * s_x
+        + axis[None, :, None] * s_y
+        + axis[None, None, :]
+    ).reshape(-1)
+    corner_offsets = _cube_corner_vertex_offsets(res, index_dtype)
+    return base_idx[:, None] + corner_offsets[None, :]
 
 
 def identify_sam3d_flexicubes_surface_cubes(
@@ -472,9 +485,23 @@ def identify_sam3d_flexicubes_surface_edges(
     sdf_np = np.asarray(sdf, dtype=np.float32).reshape(-1)
     cube_idx = _validate_cube_vertex_indices(cube_vertex_indices)
     surf_mask = np.asarray(surface_cube_mask, dtype=bool).reshape(-1)
-    if surf_mask.shape[0] != cube_idx.shape[0]:
-        raise ValueError(f"SAM3D surface cube mask must have shape ({cube_idx.shape[0]},), got {surf_mask.shape}")
     surf_cube_count = int(surf_mask.sum())
+    if cube_idx.shape[0] == surf_mask.shape[0]:
+        surf_cube_idx = cube_idx[surf_mask]
+    elif cube_idx.shape[0] == surf_cube_count:
+        surf_cube_idx = cube_idx
+    else:
+        raise ValueError(f"SAM3D surface cube mask must have shape ({cube_idx.shape[0]},), got {surf_mask.shape}")
+    return _identify_sam3d_flexicubes_surface_edges_from_surface_cubes(sdf_np, surf_cube_idx)
+
+
+def _identify_sam3d_flexicubes_surface_edges_from_surface_cubes(
+    sdf: np.ndarray,
+    surface_cube_vertex_indices: np.ndarray,
+) -> Sam3dFlexiCubesSurfaceEdges:
+    sdf_np = np.asarray(sdf, dtype=np.float32).reshape(-1)
+    surf_cube_idx = _validate_cube_vertex_indices(surface_cube_vertex_indices)
+    surf_cube_count = int(surf_cube_idx.shape[0])
     if surf_cube_count == 0:
         empty_cube_edges = np.empty((0, 12), dtype=np.int64)
         return Sam3dFlexiCubesSurfaceEdges(
@@ -484,9 +511,9 @@ def identify_sam3d_flexicubes_surface_edges(
             cube_surface_edge_mask=np.empty((0, 12), dtype=bool),
         )
 
-    all_edges = cube_idx[surf_mask][:, _FLEXICUBES_CUBE_EDGES].reshape(-1, 2)
+    all_edges = surf_cube_idx[:, _FLEXICUBES_CUBE_EDGES].reshape(-1, 2)
     unique_edges, inverse, counts = np.unique(all_edges, axis=0, return_inverse=True, return_counts=True)
-    edge_signs = (sdf_np[unique_edges.reshape(-1)].reshape(-1, 2) < 0)
+    edge_signs = sdf_np[unique_edges.reshape(-1)].reshape(-1, 2) < 0
     edge_surface_mask = edge_signs.sum(axis=1) == 1
     cube_surface_edge_mask = edge_surface_mask[inverse].reshape(surf_cube_count, 12)
     cube_edge_counts = counts[inverse].reshape(surf_cube_count, 12).astype(np.int64, copy=False)
@@ -518,13 +545,14 @@ def activate_sam3d_flexicubes_weights(
     weights_np = np.asarray(weights, dtype=np.float32)
     if weights_np.ndim != 2 or weights_np.shape != (surf_mask.shape[0], 21):
         raise ValueError(f"SAM3D FlexiCubes weights must have shape ({surf_mask.shape[0]},21), got {weights_np.shape}")
-    beta = np.tanh(weights_np[:, :12]) * np.float32(weight_scale) + np.float32(1.0)
-    alpha = np.tanh(weights_np[:, 12:20]) * np.float32(weight_scale) + np.float32(1.0)
-    gamma = _sigmoid_np(weights_np[:, 20]) * np.float32(weight_scale) + np.float32((1.0 - weight_scale) / 2.0)
+    surf_weights = weights_np[surf_mask]
+    beta = np.tanh(surf_weights[:, :12]) * np.float32(weight_scale) + np.float32(1.0)
+    alpha = np.tanh(surf_weights[:, 12:20]) * np.float32(weight_scale) + np.float32(1.0)
+    gamma = _sigmoid_np(surf_weights[:, 20]) * np.float32(weight_scale) + np.float32((1.0 - weight_scale) / 2.0)
     return Sam3dFlexiCubesActivatedWeights(
-        beta=beta[surf_mask].astype(np.float32, copy=False),
-        alpha=alpha[surf_mask].astype(np.float32, copy=False),
-        gamma=gamma[surf_mask].astype(np.float32, copy=False),
+        beta=beta.astype(np.float32, copy=False),
+        alpha=alpha.astype(np.float32, copy=False),
+        gamma=gamma.astype(np.float32, copy=False),
     )
 
 
@@ -538,28 +566,64 @@ def compute_sam3d_flexicubes_case_ids(
     surf_mask = np.asarray(surface_cube_mask, dtype=bool).reshape(-1)
     if occupancy_np.ndim != 2 or occupancy_np.shape[1] != 8:
         raise ValueError(f"SAM3D FlexiCubes occupancy must have shape (N,8), got {occupancy_np.shape}")
-    if occupancy_np.shape[0] != surf_mask.shape[0]:
+    surf_count = int(surf_mask.sum())
+    if occupancy_np.shape[0] == surf_mask.shape[0]:
+        surf_occupancy = occupancy_np[surf_mask]
+    elif occupancy_np.shape[0] == surf_count:
+        surf_occupancy = occupancy_np
+    else:
         raise ValueError(f"SAM3D surface cube mask must have shape ({occupancy_np.shape[0]},), got {surf_mask.shape}")
+    surf_flat_indices = np.nonzero(surf_mask)[0].astype(np.int64, copy=False)
+    return _compute_sam3d_flexicubes_case_ids_for_surface(
+        surf_occupancy,
+        surf_flat_indices,
+        res,
+        total_cube_count=surf_mask.shape[0],
+    )
 
-    case_ids = (occupancy_np[surf_mask].astype(np.int64) * _FLEXICUBES_CUBE_CORNER_IDS[None, :]).sum(axis=1)
+
+def _compute_sam3d_flexicubes_case_ids_for_surface(
+    surface_occupancy: np.ndarray,
+    surface_flat_indices: np.ndarray,
+    res: int,
+    *,
+    total_cube_count: int | None = None,
+) -> np.ndarray:
+    case_ids = (surface_occupancy.astype(np.int64) * _FLEXICUBES_CUBE_CORNER_IDS[None, :]).sum(axis=1)
     problem_config = _FLEXICUBES_CHECK_TABLE[case_ids]
     to_check = problem_config[:, 0] == 1
     if not np.any(to_check):
         return case_ids.astype(np.int64, copy=False)
 
-    problem_full = np.zeros((res, res, res, 5), dtype=np.int64)
-    all_cube_coords = _dense_cube_coords(res)
-    problem_coords = all_cube_coords[surf_mask][to_check]
+    if total_cube_count is not None and total_cube_count != res**3:
+        raise ValueError(f"SAM3D surface cube mask must have shape ({res**3},), got ({total_cube_count},)")
+
+    problem_flat = np.asarray(surface_flat_indices, dtype=np.int64)[to_check]
     checked_config = problem_config[to_check]
-    problem_full[problem_coords[:, 0], problem_coords[:, 1], problem_coords[:, 2]] = checked_config
-    adj_coords = problem_coords + checked_config[:, 1:4]
-    within_range = np.all((adj_coords >= 0) & (adj_coords < res), axis=1)
+    res_sq = int(res) * int(res)
+    px = problem_flat // res_sq
+    py = (problem_flat // int(res)) % int(res)
+    pz = problem_flat % int(res)
+    adj_x = px + checked_config[:, 1]
+    adj_y = py + checked_config[:, 2]
+    adj_z = pz + checked_config[:, 3]
+    within_range = (
+        (adj_x >= 0)
+        & (adj_x < res)
+        & (adj_y >= 0)
+        & (adj_y < res)
+        & (adj_z >= 0)
+        & (adj_z < res)
+    )
     if not np.any(within_range):
         return case_ids.astype(np.int64, copy=False)
-    adj_coords = adj_coords[within_range]
+
+    adj_flat = adj_x[within_range] * res_sq + adj_y[within_range] * int(res) + adj_z[within_range]
     checked_config = checked_config[within_range]
-    adjacent_config = problem_full[adj_coords[:, 0], adj_coords[:, 1], adj_coords[:, 2]]
-    to_invert = adjacent_config[:, 0] == 1
+    pos = np.searchsorted(problem_flat, adj_flat)
+    in_bounds = pos < problem_flat.shape[0]
+    to_invert = np.zeros(adj_flat.shape[0], dtype=bool)
+    to_invert[in_bounds] = problem_flat[pos[in_bounds]] == adj_flat[in_bounds]
     if np.any(to_invert):
         surface_positions = np.nonzero(to_check)[0][within_range][to_invert]
         case_ids[surface_positions] = checked_config[to_invert, -1]
@@ -576,6 +640,7 @@ def compute_sam3d_flexicubes_dual_vertex_candidates(
     cube_edge_indices: np.ndarray,
     *,
     colors: np.ndarray | None = None,
+    sigmoid_colors: bool = False,
 ) -> Sam3dFlexiCubesDualVertexCandidates:
     vertices_np = np.asarray(vertices, dtype=np.float32)
     sdf_np = np.asarray(sdf, dtype=np.float32).reshape(-1)
@@ -637,6 +702,8 @@ def compute_sam3d_flexicubes_dual_vertex_candidates(
         if colors_np.ndim != 2 or colors_np.shape[0] != vertices_np.shape[0]:
             raise ValueError(f"SAM3D FlexiCubes colors must have shape ({vertices_np.shape[0]},C), got {colors_np.shape}")
         surf_edge_colors = colors_np[surface_edges_np.reshape(-1)].reshape(surface_edges_np.shape[0], 2, colors_np.shape[1])
+        if sigmoid_colors:
+            surf_edge_colors = _sigmoid_np(surf_edge_colors)
         color_group = surf_edge_colors[idx_group]
         edge_colors = _flexicubes_linear_interp(s_group * alpha_group, color_group)
         dual_colors = np.zeros((total_vertices, colors_np.shape[1]), dtype=np.float32)
@@ -674,41 +741,56 @@ def _extract_sam3d_flexicubes_surface_core_or_blocker(
 ) -> tuple[Sam3dFlexiCubesSurfaceCore | None, Sam3dAssetBlocker | None, dict[str, object]]:
     res = _validate_extraction_resolution(extraction_resolution)
     use_color = fields.colors is not None
-    pre_estimate = estimate_sam3d_flexicubes_bytes(res, use_color=use_color)
-    metadata: dict[str, object] = {
-        "extraction_resolution": int(res),
-        "flexicubes_memory_estimate": pre_estimate,
-        "estimated_flexicubes_bytes": pre_estimate["estimated_flexicubes_bytes"],
-        "max_flexicubes_bytes": None if max_flexicubes_bytes is None else int(max_flexicubes_bytes),
-    }
-    blocker = _flexicubes_guard_blocker(pre_estimate, max_flexicubes_bytes, metadata)
-    if blocker is not None:
-        return None, blocker, metadata
-
-    cube_idx = sam3d_dense_cube_vertex_indices(res)
-    surface_cubes = identify_sam3d_flexicubes_surface_cubes(fields.sdf, cube_idx)
-    surface_estimate = estimate_sam3d_flexicubes_bytes(
+    scan_estimate = estimate_sam3d_flexicubes_bytes(
         res,
-        surface_cube_count=int(surface_cubes.indices.shape[0]),
+        surface_cube_count=0,
+        surface_edge_count=0,
         use_color=use_color,
     )
-    metadata.update(
-        {
-            "surface_cube_count": int(surface_cubes.indices.shape[0]),
-            "flexicubes_memory_estimate": surface_estimate,
-            "estimated_flexicubes_bytes": surface_estimate["estimated_flexicubes_bytes"],
-        }
+    pre_metadata: dict[str, object] = {
+        "extraction_resolution": int(res),
+        "flexicubes_memory_estimate": scan_estimate,
+        "estimated_flexicubes_bytes": scan_estimate["estimated_flexicubes_bytes"],
+        "max_flexicubes_bytes": None if max_flexicubes_bytes is None else int(max_flexicubes_bytes),
+    }
+    pre_blocker = _flexicubes_guard_blocker(scan_estimate, max_flexicubes_bytes, pre_metadata)
+    if pre_blocker is not None:
+        return None, pre_blocker, pre_metadata
+
+    surface_mask, surface_indices, surface_coords, surface_occupancy = _scan_sam3d_flexicubes_surface_cubes_from_sdf(
+        fields.sdf,
+        res,
     )
+    surface_cube_count = int(surface_indices.shape[0])
+    surface_estimate = estimate_sam3d_flexicubes_bytes(
+        res,
+        surface_cube_count=surface_cube_count,
+        use_color=use_color,
+    )
+    metadata: dict[str, object] = {
+        "extraction_resolution": int(res),
+        "surface_cube_count": surface_cube_count,
+        "flexicubes_memory_estimate": surface_estimate,
+        "estimated_flexicubes_bytes": surface_estimate["estimated_flexicubes_bytes"],
+        "max_flexicubes_bytes": None if max_flexicubes_bytes is None else int(max_flexicubes_bytes),
+    }
     blocker = _flexicubes_guard_blocker(surface_estimate, max_flexicubes_bytes, metadata)
     if blocker is not None:
         return None, blocker, metadata
 
+    surface_cube_vertex_indices = _cube_vertex_indices_from_coords3d(surface_coords, res)
+    surface_cubes = Sam3dFlexiCubesSurfaceCubes(
+        mask=surface_mask,
+        indices=surface_indices,
+        occupancy=surface_occupancy,
+        cube_vertex_indices=surface_cube_vertex_indices,
+    )
     weights = activate_sam3d_flexicubes_weights(fields.weights, surface_cubes.mask)
-    case_ids = compute_sam3d_flexicubes_case_ids(surface_cubes.occupancy, surface_cubes.mask, res)
-    surface_edges = identify_sam3d_flexicubes_surface_edges(fields.sdf, cube_idx, surface_cubes.mask)
+    case_ids = _compute_sam3d_flexicubes_case_ids_for_surface(surface_occupancy, surface_indices, res)
+    surface_edges = _identify_sam3d_flexicubes_surface_edges_from_surface_cubes(fields.sdf, surface_cube_vertex_indices)
     edge_estimate = estimate_sam3d_flexicubes_bytes(
         res,
-        surface_cube_count=int(surface_cubes.indices.shape[0]),
+        surface_cube_count=surface_cube_count,
         surface_edge_count=int(surface_edges.edges.shape[0]),
         use_color=use_color,
     )
@@ -726,12 +808,13 @@ def _extract_sam3d_flexicubes_surface_core_or_blocker(
     dual_vertices = compute_sam3d_flexicubes_dual_vertex_candidates(
         fields.deformed_vertices,
         fields.sdf,
-        cube_idx[surface_cubes.mask],
+        surface_cube_vertex_indices,
         surface_edges.edges,
         case_ids,
         weights,
         surface_edges.cube_edge_indices,
-        colors=_sigmoid_np(fields.colors) if fields.colors is not None else None,
+        colors=fields.colors,
+        sigmoid_colors=use_color,
     )
     metadata.update(
         {
@@ -1086,27 +1169,88 @@ def _dense_attrs(coords: np.ndarray, feats: np.ndarray, *, res: int, sdf_init: b
 
 def _dense_grid_vertices(res: int) -> np.ndarray:
     res_v = res + 1
-    vertex_ids = np.arange(res_v**3, dtype=np.int64)
-    return np.stack(
-        (
-            vertex_ids // (res_v**2),
-            (vertex_ids // res_v) % res_v,
-            vertex_ids % res_v,
-        ),
-        axis=1,
-    ).astype(np.float32)
+    axis = np.arange(res_v, dtype=np.float32)
+    grid = np.empty((res_v, res_v, res_v, 3), dtype=np.float32)
+    grid[..., 0] = axis[:, None, None]
+    grid[..., 1] = axis[None, :, None]
+    grid[..., 2] = axis[None, None, :]
+    return grid.reshape(-1, 3)
 
 
 def _dense_cube_coords(res: int) -> np.ndarray:
-    cube_ids = np.arange(res**3, dtype=np.int64)
-    return np.stack(
-        (
-            cube_ids // (res**2),
-            (cube_ids // res) % res,
-            cube_ids % res,
-        ),
-        axis=1,
-    ).astype(np.int32)
+    axis = np.arange(res, dtype=np.int32)
+    grid = np.empty((res, res, res, 3), dtype=np.int32)
+    grid[..., 0] = axis[:, None, None]
+    grid[..., 1] = axis[None, :, None]
+    grid[..., 2] = axis[None, None, :]
+    return grid.reshape(-1, 3)
+
+
+def _cube_vertex_index_dtype(res: int) -> type[np.int32] | type[np.int64]:
+    return np.int32 if ((res + 1) ** 3) <= np.iinfo(np.int32).max else np.int64
+
+
+def _cube_corner_vertex_offsets(res: int, index_dtype: type[np.int32] | type[np.int64]) -> np.ndarray:
+    res_v = res + 1
+    s_x = index_dtype(res_v * res_v)
+    s_y = index_dtype(res_v)
+    return (
+        _MESH_CUBE_CORNERS_3D[:, 0].astype(index_dtype) * s_x
+        + _MESH_CUBE_CORNERS_3D[:, 1].astype(index_dtype) * s_y
+        + _MESH_CUBE_CORNERS_3D[:, 2].astype(index_dtype)
+    )
+
+
+def _cube_vertex_indices_from_coords3d(coords3d: np.ndarray, res: int) -> np.ndarray:
+    res_v = res + 1
+    index_dtype = _cube_vertex_index_dtype(res)
+    s_x = index_dtype(res_v * res_v)
+    s_y = index_dtype(res_v)
+    coords_idx = np.asarray(coords3d, dtype=index_dtype)
+    base_idx = coords_idx[:, 0] * s_x + coords_idx[:, 1] * s_y + coords_idx[:, 2]
+    corner_offsets = _cube_corner_vertex_offsets(res, index_dtype)
+    return base_idx[:, None] + corner_offsets[None, :]
+
+
+def _scan_sam3d_flexicubes_surface_cubes_from_sdf(
+    sdf: np.ndarray,
+    extraction_resolution: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    res = _validate_extraction_resolution(extraction_resolution)
+    res_v = res + 1
+    expected_vertices = res_v**3
+    sdf_np = np.asarray(sdf, dtype=np.float32).reshape(-1)
+    if sdf_np.shape[0] != expected_vertices:
+        raise ValueError(
+            f"SAM3D FlexiCubes SDF must have {expected_vertices} entries for "
+            f"extraction_resolution={res}, got {sdf_np.shape[0]}"
+        )
+    occ_grid = sdf_np.reshape(res_v, res_v, res_v) < 0
+    any_occ = np.array(occ_grid[:-1, :-1, :-1], dtype=bool, order="C", copy=True)
+    all_occ = np.array(occ_grid[:-1, :-1, :-1], dtype=bool, order="C", copy=True)
+    for dx, dy, dz in _MESH_CUBE_CORNERS_3D[1:]:
+        sx = slice(int(dx), res + int(dx))
+        sy = slice(int(dy), res + int(dy))
+        sz = slice(int(dz), res + int(dz))
+        corner_occ = occ_grid[sx, sy, sz]
+        any_occ |= corner_occ
+        all_occ &= corner_occ
+    np.logical_not(all_occ, out=all_occ)
+    np.logical_and(any_occ, all_occ, out=any_occ)
+    del all_occ
+    mask_3d = any_occ
+    sx_idx, sy_idx, sz_idx = np.nonzero(mask_3d)
+    surface_coords = np.stack((sx_idx, sy_idx, sz_idx), axis=1).astype(np.int32, copy=False)
+    res_sq = int(res) * int(res)
+    surface_indices = (
+        sx_idx.astype(np.int64) * res_sq
+        + sy_idx.astype(np.int64) * int(res)
+        + sz_idx.astype(np.int64)
+    )
+    surface_occupancy = np.empty((sx_idx.shape[0], 8), dtype=bool)
+    for corner_idx, (dx, dy, dz) in enumerate(_MESH_CUBE_CORNERS_3D):
+        surface_occupancy[:, corner_idx] = occ_grid[sx_idx + int(dx), sy_idx + int(dy), sz_idx + int(dz)]
+    return mask_3d.reshape(-1), surface_indices, surface_coords, surface_occupancy
 
 
 def _vertex_indices_from_coords(coords: np.ndarray, res_v: int) -> np.ndarray:
@@ -1115,7 +1259,9 @@ def _vertex_indices_from_coords(coords: np.ndarray, res_v: int) -> np.ndarray:
 
 
 def _validate_cube_vertex_indices(cube_vertex_indices: np.ndarray) -> np.ndarray:
-    cube_idx = np.asarray(cube_vertex_indices, dtype=np.int64)
+    cube_idx = np.asarray(cube_vertex_indices)
+    if not np.issubdtype(cube_idx.dtype, np.integer):
+        cube_idx = cube_idx.astype(np.int64)
     if cube_idx.ndim != 2 or cube_idx.shape[1] != 8:
         raise ValueError(f"SAM3D FlexiCubes cube indices must have shape (N,8), got {cube_idx.shape}")
     return cube_idx

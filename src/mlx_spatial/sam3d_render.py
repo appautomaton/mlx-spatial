@@ -8,7 +8,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .gs_rasterize import GaussianRasterizeResult, rasterize_gaussians
+from .gs_rasterize import GaussianRasterizeResult, GaussianSplatRenderer, rasterize_gaussians
 
 
 @dataclass(frozen=True)
@@ -129,6 +129,10 @@ def render_sam3d_gaussian_multiview(
     if not render_cameras:
         raise ValueError("render_sam3d_gaussian_multiview requires at least one camera")
 
+    renderer = GaussianSplatRenderer(
+        use_metal=use_metal,
+        allow_cpu_fallback=allow_cpu_fallback,
+    )
     results: list[GaussianRasterizeResult] = []
     rgba: list[np.ndarray] = []
     depth: list[np.ndarray] = []
@@ -141,6 +145,7 @@ def render_sam3d_gaussian_multiview(
             sh_dc,
             camera.as_raster_camera(),
             (height, width),
+            renderer=renderer,
             use_metal=use_metal,
             allow_cpu_fallback=allow_cpu_fallback,
         )
@@ -287,8 +292,26 @@ def _apply_transform(points: np.ndarray, transform: np.ndarray) -> np.ndarray:
 
 
 def _nearest_neighbor_indices(source: np.ndarray, target: np.ndarray) -> np.ndarray:
-    distances = np.sum((source[:, None, :] - target[None, :, :]) ** 2, axis=-1)
-    return np.argmin(distances, axis=1).astype(np.int64, copy=False)
+    source_np = np.asarray(source, dtype=np.float64)
+    target_np = np.asarray(target, dtype=np.float64)
+    if source_np.ndim != 2 or target_np.ndim != 2:
+        raise ValueError(
+            f"nearest-neighbor inputs must be 2D arrays, got source {source_np.shape} and target {target_np.shape}"
+        )
+    if source_np.shape[1] != target_np.shape[1]:
+        raise ValueError(
+            f"nearest-neighbor feature dimensions must match, got {source_np.shape[1]} and {target_np.shape[1]}"
+        )
+    if target_np.shape[0] == 0:
+        raise ValueError("attempt to get nearest neighbors of an empty target sequence")
+    if source_np.shape[0] == 0:
+        return np.empty((0,), dtype=np.int64)
+    if not np.all(np.isfinite(source_np)) or not np.all(np.isfinite(target_np)):
+        raise ValueError("nearest-neighbor source and target points must be finite")
+    from scipy.spatial import cKDTree
+
+    _, indices = cKDTree(target_np).query(source_np, k=1)
+    return np.asarray(indices, dtype=np.int64).reshape(-1)
 
 
 def _rmse(source: np.ndarray, target: np.ndarray) -> float:

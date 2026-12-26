@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import logging
 import shutil
 import subprocess
 
@@ -14,12 +15,14 @@ from mlx_spatial.vggt_omega_geometry import remap_vggt_omega_intrinsics_for_colm
 from mlx_spatial.vggt_omega_inference import VggtOmegaInferencePipeline
 from mlx_spatial.vggt_omega_preprocess import load_and_preprocess_vggt_omega_images
 from mlx_spatial.vggt_omega_video import (
+    DEFAULT_VIDEO_MAX_FRAMES,
     VggtOmegaVideoDependencyError,
     is_vggt_omega_video_path,
     load_and_preprocess_vggt_omega_video,
     probe_vggt_omega_video,
     resolve_ffmpeg_binaries,
     resolve_vggt_omega_input_source,
+    resolve_video_max_frames,
 )
 
 _HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
@@ -519,5 +522,175 @@ def test_video_keyboard_interrupt_terminates_ffmpeg_subprocess(tmp_path: Path, m
 
     assert "terminate" in events
     assert "wait(None)" not in events
+
+
+def test_video_default_max_frames_cap_unlimited_override_and_dynamic_resize(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    """Verify DEFAULT_VIDEO_MAX_FRAMES cap, max_frames=0 unlimited override, and pre-allocated resize."""
+
+    import io
+    import mlx_spatial.vggt_omega_video as vggt_video
+
+    assert DEFAULT_VIDEO_MAX_FRAMES == 300
+    assert resolve_video_max_frames(None) == (300, "default_cap")
+    assert resolve_video_max_frames(0) == (None, "unlimited")
+    assert resolve_video_max_frames(12) == (12, "explicit_cap")
+    with pytest.raises(ValueError, match="max_frames"):
+        resolve_video_max_frames(-1)
+
+    fake_clip = tmp_path / "bounded.mp4"
+    fake_clip.write_bytes(b"fake")
+    width, height = 64, 48
+    total_stream_frames = 12
+    stream_payload = bytearray()
+    for idx in range(total_stream_frames):
+        frame = np.full((height, width, 3), idx * 20, dtype=np.uint8)
+        stream_payload.extend(frame.tobytes())
+
+    monkeypatch.setattr(
+        vggt_video, "resolve_ffmpeg_binaries", lambda **_kw: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    )
+    probe_est = {"nb": total_stream_frames}
+    monkeypatch.setattr(
+        vggt_video,
+        "probe_vggt_omega_video",
+        lambda _p, **_kw: vggt_video.VggtOmegaVideoInfo(
+            path=fake_clip,
+            coded_width=width,
+            coded_height=height,
+            display_width=width,
+            display_height=height,
+            rotation_deg=0,
+            fps=10.0,
+            duration_s=None,
+            frame_count_est=probe_est["nb"],
+            pix_fmt="yuv420p",
+            codec_name="h264",
+            format_name="mp4",
+            stream_index=0,
+        ),
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str], data: bytes) -> None:
+            seen_cmds.append(list(cmd))
+            self.stdout = io.BytesIO(data)
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, *a, **kw: _FakeProc(cmd, bytes(stream_payload)),
+    )
+
+    # 1. Default cap (monkeypatched to 5) bounds decoding when max_frames is None and logs a warning.
+    monkeypatch.setattr(vggt_video, "DEFAULT_VIDEO_MAX_FRAMES", 5)
+    with caplog.at_level(logging.WARNING, logger=vggt_video.__name__):
+        pre_capped = load_and_preprocess_vggt_omega_video(
+            fake_clip, image_resolution=64, mode="max_size", max_frames=None
+        )
+    assert pre_capped.frame_count == 5
+    assert pre_capped.images_nhwc.dtype == np.float32
+    assert pre_capped.images_nhwc.flags.c_contiguous
+    assert "-frames:v" in seen_cmds[-1]
+    assert seen_cmds[-1][seen_cmds[-1].index("-frames:v") + 1] == "5"
+    assert any("default frame cap" in rec.message for rec in caplog.records)
+
+    # 2. Explicit max_frames=0 means unlimited and grows cleanly even when ffprobe underestimates.
+    probe_est["nb"] = 3
+    pre_unlimited = load_and_preprocess_vggt_omega_video(
+        fake_clip, image_resolution=64, mode="max_size", max_frames=0
+    )
+    assert pre_unlimited.frame_count == total_stream_frames
+    assert "-frames:v" not in seen_cmds[-1]
+    for idx in range(total_stream_frames):
+        expected_val = np.float32(idx * 20) * np.float32(1.0 / 255.0)
+        np.testing.assert_allclose(pre_unlimited.images_nhwc[idx], expected_val, atol=1e-6)
+
+    # 3. Explicit max_frames=7 shrinks cleanly when fewer frames arrive than ffprobe estimated.
+    probe_est["nb"] = 50
+    short_payload = bytes(stream_payload[: 4 * width * height * 3])
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, *a, **kw: _FakeProc(cmd, short_payload),
+    )
+    pre_shrunk = load_and_preprocess_vggt_omega_video(
+        fake_clip, image_resolution=64, mode="max_size", max_frames=7
+    )
+    assert pre_shrunk.frame_count == 4
+    assert pre_shrunk.images_nhwc.shape == (4, 48, 64, 3)
+    assert pre_shrunk.images_nhwc.dtype == np.float32
+    assert "-frames:v" in seen_cmds[-1]
+    assert seen_cmds[-1][seen_cmds[-1].index("-frames:v") + 1] == "7"
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg/ffprobe not installed")
+def test_video_default_max_frames_cap_real_ffmpeg(tmp_path: Path, monkeypatch) -> None:
+    """Verify real ffmpeg honors monkeypatched DEFAULT_VIDEO_MAX_FRAMES and max_frames=0 unlimited."""
+
+    import mlx_spatial.vggt_omega_video as vggt_video
+
+    clip = _write_synthetic_video(tmp_path / "cap10.mp4", width=64, height=48, num_frames=10, fps=10)
+    monkeypatch.setattr(vggt_video, "DEFAULT_VIDEO_MAX_FRAMES", 4)
+
+    pre_cap = load_and_preprocess_vggt_omega_video(clip, image_resolution=64, mode="max_size")
+    assert pre_cap.frame_count == 4
+
+    pre_all = load_and_preprocess_vggt_omega_video(
+        clip, image_resolution=64, mode="max_size", max_frames=0
+    )
+    assert pre_all.frame_count == 10
+
+
+def test_video_bool_max_frames_rejected_and_unbounded_initial_capacity_capped() -> None:
+    import mlx_spatial.vggt_omega_video as vggt_video
+
+    for bad_value in (True, False):
+        with pytest.raises(ValueError, match="max_frames"):
+            vggt_video.resolve_video_max_frames(bad_value)  # type: ignore[arg-type]
+
+    bogus_info = vggt_video.VggtOmegaVideoInfo(
+        path=Path("bogus.mp4"),
+        stream_index=0,
+        coded_width=64,
+        coded_height=48,
+        display_width=64,
+        display_height=48,
+        rotation_deg=0,
+        fps=30.0,
+        duration_s=36000.0,
+        frame_count_est=1_080_000,
+        pix_fmt="yuv420p",
+        codec_name="h264",
+        format_name="mov,mp4",
+    )
+    cap = vggt_video._estimate_video_frame_capacity(
+        bogus_info,
+        video_fps=None,
+        stride=1,
+        effective_max_frames=None,
+        start_sec=None,
+        end_sec=None,
+    )
+    assert cap == vggt_video._MAX_UNBOUNDED_INITIAL_CAPACITY
 
 

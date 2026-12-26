@@ -2,6 +2,7 @@ import json
 import shutil
 import struct
 import subprocess
+import zipfile
 
 import numpy as np
 import pytest
@@ -18,11 +19,13 @@ from mlx_spatial.vggt_omega_calibration import (
     compute_surface_normal_cosine_similarity,
 )
 from mlx_spatial.vggt_omega_export import export_vggt_omega_point_cloud_ply
+from mlx_spatial.vggt_omega_geometry import unproject_depth_to_world_points
 from mlx_spatial.vggt_omega_inference import VggtOmegaInferencePipeline, VggtOmegaPredictions
 from mlx_spatial.vggt_omega_preprocess import (
     VggtOmegaPreprocessedInput,
     load_and_preprocess_vggt_omega_images,
 )
+from mlx_spatial.vggt_omega_video import DEFAULT_VIDEO_MAX_FRAMES
 from tests.vggt_omega_test_utils import write_synthetic_vggt_omega_checkpoint
 
 
@@ -91,11 +94,11 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert pipe._dense_head is not None
         assert set(res_exp.artifacts) == {
             "cameras_json",
-            "scene_npz",
             "points_ply",
             "scene_glb",
             "trace_json",
         }
+        assert not (out_dir / "scene.npz").exists()
         assert res_exp.trace is not None and res_exp.trace.exported_point_count == 500
         assert res_exp.trace.glb_bytes is not None and res_exp.trace.glb_bytes > 0
         assert res_exp.trace.glb_frustum_depth is not None and res_exp.trace.glb_frustum_depth > 0.0
@@ -120,10 +123,6 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         assert trace_payload["glb_bytes"] == res_exp.trace.glb_bytes
         assert trace_payload["colmap_space"] is None
 
-        with np.load(res_exp.artifacts["scene_npz"]) as bundle:
-            assert bundle["depth"].shape == (2, 32, 48, 1)
-            assert bundle["world_points"].shape == (2, 32, 48, 3)
-
         ply_bytes = res_exp.artifacts["points_ply"].read_bytes()
         header_end = ply_bytes.index(b"end_header\n") + len(b"end_header\n")
         assert ply_bytes.startswith(b"ply\nformat binary_little_endian 1.0\n")
@@ -133,6 +132,39 @@ def test_vggt_omega_pipeline_reconstruct_export_staged_unload_and_calibration(tm
         x0, y0, z0, r0, g0, b0 = struct.unpack_from("<fffBBB", payload, 0)
         assert all(np.isfinite([x0, y0, z0]))
         assert all(0 <= ch <= 255 for ch in (r0, g0, b0))
+
+        # Opt-in export_npz=True writes compressed scene.npz with uint8 images, pixel_center_offset,
+        # and omits recomputable world_points (which round-trip via unproject_depth_to_world_points).
+        out_npz = tmp_path / "out_npz"
+        res_npz = pipe.reconstruct(
+            img_dir,
+            image_resolution=48,
+            mode="max_size",
+            output_dir=out_npz,
+            export_npz=True,
+            export_ply=False,
+            export_glb=False,
+        )
+        assert res_npz.ready and res_npz.predictions is not None
+        assert set(res_npz.artifacts) == {"cameras_json", "scene_npz", "trace_json"}
+        with zipfile.ZipFile(res_npz.artifacts["scene_npz"], "r") as zf:
+            assert all(info.compress_type == zipfile.ZIP_DEFLATED for info in zf.infolist())
+        with np.load(res_npz.artifacts["scene_npz"]) as bundle:
+            assert "world_points" not in bundle.files
+            assert bundle["images"].dtype == np.uint8
+            expected_u8 = np.clip(
+                np.rint(res_npz.predictions.images_nhwc * 255.0), 0.0, 255.0
+            ).astype(np.uint8)
+            np.testing.assert_array_equal(bundle["images"], expected_u8)
+            assert bundle["depth"].shape == (2, 32, 48, 1)
+            assert float(bundle["pixel_center_offset"]) == pytest.approx(0.5)
+            reconstructed_wp = unproject_depth_to_world_points(
+                bundle["depth"],
+                bundle["extrinsics"],
+                bundle["intrinsics"],
+                pixel_center_offset=float(bundle["pixel_center_offset"]),
+            )
+            np.testing.assert_allclose(reconstructed_wp, res_npz.predictions.world_points, atol=1e-5)
 
         # Second call reuses loaded weights and honors export_npz=False, export_ply=False, export_glb=False
         out_cam_only = tmp_path / "out_cam"
@@ -578,11 +610,15 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
         == 0
     )
     cli_out_json = json.loads(capsys.readouterr().out)
+    assert "scene_npz" not in cli_out_json["artifacts"]
+    assert not (tmp_path / "cli_out" / "scene.npz").exists()
     assert "scene_glb" in cli_out_json["artifacts"]
     assert "colmap_sparse_dir" in cli_out_json["artifacts"]
     assert cli_out_json["trace"]["glb_align_to_frame0"] is True
     assert cli_out_json["trace"]["colmap_space"] == "processed"
 
+    # Opt-in --export-npz writes compressed scene.npz with uint8 images and pixel_center_offset
+    cli_npz_dir = tmp_path / "cli_npz_out"
     assert (
         vggt_omega_main(
             [
@@ -594,6 +630,36 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
                 "48",
                 "--mode",
                 "max_size",
+                "--export-npz",
+                "--no-ply",
+                "--no-glb",
+                "--output-dir",
+                str(cli_npz_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    cli_npz_json = json.loads(capsys.readouterr().out)
+    assert set(cli_npz_json["artifacts"]) == {"cameras_json", "scene_npz", "trace_json"}
+    with np.load(cli_npz_dir / "scene.npz") as cli_bundle:
+        assert "world_points" not in cli_bundle.files
+        assert cli_bundle["images"].dtype == np.uint8
+        assert float(cli_bundle["pixel_center_offset"]) == pytest.approx(0.5)
+
+    # Backward-compatible --no-npz overrides --export-npz cleanly
+    assert (
+        vggt_omega_main(
+            [
+                "reconstruct",
+                str(img_dir),
+                "--root",
+                str(weights_dir),
+                "--resolution",
+                "48",
+                "--mode",
+                "max_size",
+                "--export-npz",
                 "--no-npz",
                 "--no-ply",
                 "--no-glb",
@@ -606,6 +672,11 @@ def test_vggt_omega_cli_subcommands_errors_and_lazy_package_exports(tmp_path, ca
     )
     no_glb_json = json.loads(capsys.readouterr().out)
     assert set(no_glb_json["artifacts"]) == {"cameras_json", "trace_json"}
+
+    with pytest.raises(SystemExit):
+        vggt_omega_main(
+            ["reconstruct", str(img_dir), "--root", str(weights_dir), "--export-npz"]
+        )
 
     assert (
         vggt_omega_main(
@@ -799,8 +870,19 @@ def test_vggt_omega_sliding_window_video_single_load_and_cli(tmp_path, monkeypat
     # Weights MUST load exactly ONCE across all 3 windows and unload once finished!
     assert load_counts == {"agg": 1, "cam": 1, "dense": 1}
     assert pipe._aggregator is None and pipe._camera_head is None and pipe._dense_head is None
+    assert "scene_npz" not in res.artifacts
+    assert "after_unload_patch_embed" in res.trace.memory_snapshots
+    assert "patch_embed" in res.trace.staged_unload_events
+    assert "patch_tokens_chunks" in res.trace.staged_unload_events
+    assert "window_cached_tokens" in res.trace.staged_unload_events
 
     assert res.trace.source_type == expected_source_type
+    if has_ffmpeg:
+        assert res.trace.video_max_frames == DEFAULT_VIDEO_MAX_FRAMES
+        assert res.trace.video_max_frames_policy == "default_cap"
+    else:
+        assert res.trace.video_max_frames is None
+        assert res.trace.video_max_frames_policy is None
     assert res.trace.window_size == 4
     assert res.trace.window_overlap == 2
     assert res.trace.window_count == 3
@@ -956,3 +1038,179 @@ def test_vggt_omega_sliding_window_video_single_load_and_cli(tmp_path, monkeypat
         )
         assert cal_vid.frame_count == 2
         assert len(cal_vid.entries) == 2
+
+
+@pytest.mark.integration
+def test_vggt_omega_multi_window_staged_unload_order_and_numerical_parity(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Verify multi-window staged_unload drops patch_embed before loading heads and matches resident output."""
+
+    import mlx_spatial.vggt_omega_inference as vggt_inf
+
+    weights_dir = tmp_path / "weights"
+    write_synthetic_vggt_omega_checkpoint(
+        weights_dir / VGGT_OMEGA_CHECKPOINT_FILENAME,
+        embed_dim=128,
+        num_heads=4,
+        patch_embed_depth=2,
+        aggregator_depth=4,
+        camera_trunk_depth=2,
+        seed=91,
+    )
+    img_dir = tmp_path / "frames8"
+    img_dir.mkdir()
+    _write_test_images(img_dir, count=8)
+
+    # 1. Resident baseline (staged_unload=False) with frame_batch_size=2 (matches window_step=2)
+    with VggtOmegaInferencePipeline(weights_dir, precision="bf16", staged_unload=False) as res_pipe:
+        baseline = res_pipe.reconstruct(
+            img_dir,
+            image_resolution=48,
+            mode="max_size",
+            window_size=4,
+            window_overlap=2,
+            frame_batch_size=2,
+            output_dir=None,
+        )
+    assert baseline.ready and baseline.predictions is not None and baseline.trace is not None
+    assert baseline.trace.staged_unload is False
+    assert baseline.trace.staged_unload_events == ()
+    assert "after_unload_patch_embed" not in baseline.trace.memory_snapshots
+
+    # 2. Staged-unload run: spy on load order, patch_embed unloading, chunk release, and cache clears
+    events: list[str] = []
+    agg_holder: list[object] = []
+    released_counts: list[int] = []
+    clear_calls = 0
+
+    orig_agg = vggt_inf.load_vggt_omega_aggregator
+    orig_cam = vggt_inf.load_vggt_omega_camera_head
+    orig_dense = vggt_inf.load_vggt_omega_dense_head
+    orig_release = vggt_inf._release_consumed_patch_chunks
+    orig_clear = vggt_inf.clear_mlx_cache
+
+    def _spy_agg(*args, **kwargs):
+        events.append("load_aggregator")
+        agg = orig_agg(*args, **kwargs)
+        agg_holder.append(agg)
+        return agg
+
+    def _spy_cam(*args, **kwargs):
+        assert len(agg_holder) == 1
+        agg = agg_holder[0]
+        # patch_embed MUST already be unloaded before camera_head is loaded!
+        assert agg.patch_blocks == ()  # type: ignore[attr-defined]
+        assert agg.patch_proj_weight_ohwi is None  # type: ignore[attr-defined]
+        events.append("load_camera_head")
+        return orig_cam(*args, **kwargs)
+
+    def _spy_dense(*args, **kwargs):
+        events.append("load_dense_head")
+        return orig_dense(*args, **kwargs)
+
+    def _spy_release(chunks, next_start):
+        count = orig_release(chunks, next_start)
+        released_counts.append(count)
+        return count
+
+    def _spy_clear():
+        nonlocal clear_calls
+        clear_calls += 1
+        orig_clear()
+
+    monkeypatch.setattr(vggt_inf, "load_vggt_omega_aggregator", _spy_agg)
+    monkeypatch.setattr(vggt_inf, "load_vggt_omega_camera_head", _spy_cam)
+    monkeypatch.setattr(vggt_inf, "load_vggt_omega_dense_head", _spy_dense)
+    monkeypatch.setattr(vggt_inf, "_release_consumed_patch_chunks", _spy_release)
+    monkeypatch.setattr(vggt_inf, "clear_mlx_cache", _spy_clear)
+
+    staged_pipe = VggtOmegaInferencePipeline(weights_dir, precision="bf16", staged_unload=True)
+    staged = staged_pipe.reconstruct(
+        img_dir,
+        image_resolution=48,
+        mode="max_size",
+        window_size=4,
+        window_overlap=2,
+        frame_batch_size=2,
+        output_dir=None,
+    )
+    assert staged.ready and staged.predictions is not None and staged.trace is not None
+    assert events == ["load_aggregator", "load_camera_head", "load_dense_head"]
+    assert sum(released_counts) == 4  # 4 chunks of 2 frames each released across 3 windows
+    assert released_counts[0] >= 1  # chunk 0 freed immediately after window 0
+    assert clear_calls >= 5  # patch_embed unload + per-window cache clears + final unload
+    assert staged_pipe._aggregator is None
+    assert staged_pipe._camera_head is None
+    assert staged_pipe._dense_head is None
+    assert "after_unload_patch_embed" in staged.trace.memory_snapshots
+    assert staged.trace.staged_unload_events == (
+        "patch_embed",
+        "patch_tokens_chunks",
+        "window_cached_tokens",
+        "aggregator",
+        "camera_head",
+        "dense_head",
+    )
+
+    # Exact numerical equivalence between staged_unload=True and staged_unload=False
+    np.testing.assert_allclose(staged.predictions.pose_enc, baseline.predictions.pose_enc, atol=1e-5)
+    np.testing.assert_allclose(staged.predictions.extrinsics, baseline.predictions.extrinsics, atol=1e-5)
+    np.testing.assert_allclose(staged.predictions.intrinsics, baseline.predictions.intrinsics, atol=1e-5)
+    np.testing.assert_allclose(staged.predictions.depth, baseline.predictions.depth, atol=1e-5)
+    np.testing.assert_allclose(staged.predictions.depth_conf, baseline.predictions.depth_conf, atol=1e-5)
+    np.testing.assert_allclose(
+        staged.predictions.world_points, baseline.predictions.world_points, atol=1e-5
+    )
+
+
+def test_vggt_omega_tail_shifted_window_patch_chunking() -> None:
+    """Nominal sliding-window stride keeps patch encoding batched when the tail window shifts left."""
+
+    import mlx.core as mx
+    from mlx_spatial.vggt_omega_inference import (
+        _release_consumed_patch_chunks,
+        _resolve_patch_chunk_size,
+        _slice_patch_chunks,
+    )
+    from mlx_spatial.vggt_omega_stitch import plan_sliding_windows
+
+    # S=25, W=24, O=6 shifts window 1 left to (1, 25); nominal stride must stay 18, not collapse to 1.
+    windows = plan_sliding_windows(25, 24, 6)
+    assert windows == ((0, 24), (1, 25))
+    assert _resolve_patch_chunk_size(24, 6, None) == 18
+    assert _resolve_patch_chunk_size(24, 6, 16) == 16
+    assert _resolve_patch_chunk_size(24, 6, 32) == 18
+
+    for num_frames, expected_windows, frame_batch_size, expected_chunk_size in (
+        (25, ((0, 24), (1, 25)), None, 18),
+        (25, ((0, 24), (1, 25)), 16, 16),
+        (43, ((0, 24), (18, 42), (19, 43)), None, 18),
+        (43, ((0, 24), (18, 42), (19, 43)), 16, 16),
+    ):
+        planned = plan_sliding_windows(num_frames, 24, 6)
+        assert planned == expected_windows
+        chunk_size = _resolve_patch_chunk_size(24, 6, frame_batch_size)
+        assert chunk_size == expected_chunk_size
+
+        full_tokens = np.arange(num_frames, dtype=np.float32).reshape(1, num_frames, 1, 1)
+        patch_chunks: list[tuple[int, int, mx.array] | None] = [
+            (c_start, min(num_frames, c_start + chunk_size), mx.array(full_tokens[:, c_start : min(num_frames, c_start + chunk_size), :, :]))
+            for c_start in range(0, num_frames, chunk_size)
+        ]
+
+        total_released = 0
+        for win_idx, (w_start, w_end) in enumerate(planned):
+            assembled = np.asarray(_slice_patch_chunks(patch_chunks, w_start, w_end))
+            np.testing.assert_array_equal(assembled, full_tokens[:, w_start:w_end, :, :])
+            next_w_start = planned[win_idx + 1][0] if (win_idx + 1) < len(planned) else num_frames
+            released = _release_consumed_patch_chunks(patch_chunks, next_w_start)
+            total_released += released
+            # Every chunk still overlapping any upcoming window must remain intact.
+            for entry in patch_chunks:
+                if entry is not None:
+                    assert entry[1] > next_w_start
+
+        assert total_released == len(patch_chunks)
+        assert all(entry is None for entry in patch_chunks)

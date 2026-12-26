@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
+import math
 import os
 from pathlib import Path
+import secrets
 import tempfile
 
 import numpy as np
@@ -93,6 +95,38 @@ def export_vggt_omega_trace_json(
     return out_path
 
 
+def _images_to_uint8(images_nhwc: np.ndarray) -> np.ndarray:
+    """Convert `[0, 1]` float images to `uint8` frame-by-frame to avoid peak float32 copies."""
+
+    images_arr = np.asarray(images_nhwc)
+    if images_arr.dtype == np.uint8:
+        return images_arr
+    if np.issubdtype(images_arr.dtype, np.floating):
+        if images_arr.ndim >= 2 and images_arr.shape[0] > 0:
+            out = np.empty(images_arr.shape, dtype=np.uint8)
+            scale = np.float32(255.0)
+            for idx in range(images_arr.shape[0]):
+                frame = np.nan_to_num(
+                    np.asarray(images_arr[idx], dtype=np.float32),
+                    nan=0.0,
+                    posinf=1.0,
+                    neginf=0.0,
+                )
+                frame *= scale
+                np.rint(frame, out=frame)
+                np.clip(frame, 0.0, 255.0, out=frame)
+                out[idx] = frame.astype(np.uint8)
+            return out
+        clean = np.nan_to_num(
+            np.asarray(images_arr, dtype=np.float32),
+            nan=0.0,
+            posinf=1.0,
+            neginf=0.0,
+        )
+        return np.clip(np.rint(clean * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+    return np.clip(images_arr, 0, 255).astype(np.uint8)
+
+
 def export_vggt_omega_scene_npz(
     path: str | Path,
     *,
@@ -103,25 +137,60 @@ def export_vggt_omega_scene_npz(
     intrinsics: np.ndarray,
     depth: np.ndarray,
     depth_conf: np.ndarray,
-    world_points: np.ndarray,
+    world_points: np.ndarray | None = None,
+    pixel_center_offset: float = 0.5,
     image_paths: Sequence[Path],
 ) -> Path:
-    """Write reconstructed multi-view geometry tensors to an uncompressed `.npz` bundle."""
+    """Write reconstructed multi-view geometry tensors to an atomic compressed `.npz` bundle.
+
+    Stores `images` compactly as `uint8` (`0..255`) and omits recomputable `world_points`
+    (accepted optionally for backward compatibility). Use `unproject_depth_to_world_points`
+    with the saved `depth`, `extrinsics`, `intrinsics`, and `pixel_center_offset` to
+    reconstruct `world_points` deterministically.
+    """
+
+    _ = world_points
+    if isinstance(pixel_center_offset, bool) or not math.isfinite(pixel_center_offset):
+        raise ValueError(f"pixel_center_offset must be finite, got {pixel_center_offset}")
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        out_path,
-        images=np.asarray(images_nhwc, dtype=np.float32),
-        valid_masks=np.asarray(valid_masks, dtype=np.bool_),
-        pose_enc=np.asarray(pose_enc, dtype=np.float32),
-        extrinsics=np.asarray(extrinsics, dtype=np.float32),
-        intrinsics=np.asarray(intrinsics, dtype=np.float32),
-        depth=np.asarray(depth, dtype=np.float32),
-        depth_conf=np.asarray(depth_conf, dtype=np.float32),
-        world_points=np.asarray(world_points, dtype=np.float32),
-        image_paths=np.array([str(p) for p in image_paths]),
-    )
+    images_u8 = _images_to_uint8(images_nhwc)
+
+    tmp_path: Path | None = None
+    replaced = False
+    try:
+        # Open via os.O_CREAT | os.O_EXCL with mode 0o666 so the OS applies the
+        # process umask thread-safely (matching sibling cameras.json / points.ply).
+        for _ in range(16):
+            candidate = out_path.parent / f".{out_path.name}.{secrets.token_hex(8)}.npz"
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError(f"could not create unique temporary file for {out_path}")
+
+        with os.fdopen(fd, "wb") as handle:
+            np.savez_compressed(
+                handle,
+                images=images_u8,
+                valid_masks=np.asarray(valid_masks, dtype=np.bool_),
+                pose_enc=np.asarray(pose_enc, dtype=np.float32),
+                extrinsics=np.asarray(extrinsics, dtype=np.float32),
+                intrinsics=np.asarray(intrinsics, dtype=np.float32),
+                depth=np.asarray(depth, dtype=np.float32),
+                depth_conf=np.asarray(depth_conf, dtype=np.float32),
+                pixel_center_offset=np.asarray(pixel_center_offset, dtype=np.float32),
+                image_paths=np.array([str(p) for p in image_paths]),
+            )
+        tmp_path.replace(out_path)
+        replaced = True
+    finally:
+        if tmp_path is not None and not replaced:
+            tmp_path.unlink(missing_ok=True)
     return out_path
 
 

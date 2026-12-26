@@ -513,6 +513,7 @@ def _flow_euler_guided_slat_prediction(
         return _flow_euler_slat_model_prediction(sample, coordinates, t, neg_conditioning, config, tensors, concat_features=concat_features)
 
     pred_pos = _flow_euler_slat_model_prediction(sample, coordinates, t, conditioning, config, tensors, concat_features=concat_features)
+    mx.eval(pred_pos)
     pred_neg = _flow_euler_slat_model_prediction(sample, coordinates, t, neg_conditioning, config, tensors, concat_features=concat_features)
     pred = guidance_strength * pred_pos + (1.0 - guidance_strength) * pred_neg
     if guidance_rescale <= 0:

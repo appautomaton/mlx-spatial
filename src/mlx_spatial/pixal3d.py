@@ -156,7 +156,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--save-decoded",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="persist intermediate and decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+        help="persist decoded O-Voxel NPZ files (decoded/shape_decoder_fields.npz and decoded/texture_decoder_pbr.npz) on disk (default: in-memory, no NPZ writes)",
+    )
+    generate_parser.add_argument(
+        "--save-intermediates",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="persist write-only Pixal3D debug stage NPZ files (sparse_projection, sparse_structure, shape_slat_*, texture_slat); default: disabled",
     )
 
     args = parser.parse_args(argv)
@@ -237,6 +243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             moge_root=args.moge_root,
             moge_memory_profile=args.moge_memory_profile,
             save_decoded=args.save_decoded,
+            save_intermediates=args.save_intermediates,
         )
         output_path = result.trace.output_path or Path("outputs/pixal3d/model.glb")
         trace_path = args.trace_output or output_path.with_name("trace.json")

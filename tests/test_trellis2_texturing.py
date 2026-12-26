@@ -12,6 +12,7 @@ from mlx_spatial.trellis2_texturing import (
     Trellis2TexturingBlocker,
     Trellis2TexturingPipeline,
     _load_obj_mesh,
+    TRELLIS2_TEXTURING_DEFAULT_DECODER_TOKEN_LIMIT,
     TRELLIS2_TEXTURING_DEFAULT_SEED,
     TRELLIS2_TEXTURING_DEFAULT_TEXTURE_SIZE,
 )
@@ -424,6 +425,7 @@ class TestTrellis2TexturingPipeline:
         assert pipeline.dino_root is None
         assert pipeline.encoder_config_path is None
         assert pipeline.encoder_checkpoint_path is None
+        assert TRELLIS2_TEXTURING_DEFAULT_DECODER_TOKEN_LIMIT == 1_000_000
 
     def test_pipeline_instantiation_with_paths(self, tmp_path):
         root = tmp_path / "custom_weights"
@@ -547,9 +549,12 @@ class TestTrellis2TexturingPipeline:
 
         root, dinov3_root, rmbg_root, img_path, mesh_path, _ = _write_fixture_outputs_root(tmp_path)
         seen_sources = []
+        seen_subdivision_shapes = []
 
         def fake_exporter(decoded_source, output_path, **kwargs):
             seen_sources.append(decoded_source)
+            if isinstance(decoded_source, DecodedOVoxelHandoff) and decoded_source.inputs is not None:
+                seen_subdivision_shapes.append(decoded_source.inputs.shape_metadata.get("subdivision_shapes"))
             out = Path(output_path)
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(b"glTF")
@@ -586,6 +591,7 @@ class TestTrellis2TexturingPipeline:
         assert [item.name for item in in_memory_result.trace.outputs] == ["textured_glb"]
         assert isinstance(seen_sources[0], DecodedOVoxelHandoff)
         assert seen_sources[0].inputs is None
+        assert seen_subdivision_shapes == [()]
         assert not (in_memory_out.parent / "decoded").exists()
         assert list(in_memory_out.parent.rglob("*.npz")) == []
 

@@ -7,8 +7,8 @@ Input:
 
 Production defaults:
     pipeline type 512, model-config SLat sampler steps, 1024 texture,
-    200k GLB face target, SpatialKit high-quality export, and automatic
-    in-memory decoded O-Voxel handoff on Macs above 64 GiB unified memory
+    200k GLB face target, SpatialKit high-quality export, and in-memory
+    decoded O-Voxel handoff across all unified-memory tiers
     (pass --save-decoded to persist decoded/*.npz).
 
     Do not pass --slat-steps for quality runs. Use --slat-steps 1 only for
@@ -109,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
         "--save-decoded",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="persist decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+        help="persist decoded O-Voxel NPZ files on disk (default: disabled across all memory tiers; keeps buffers in memory)",
     )
     args = parser.parse_args(argv)
 
@@ -156,9 +156,7 @@ def _print_effective_settings(args: argparse.Namespace, output: Path, trace_outp
         and args.texture_size == PRODUCTION_TEXTURE_SIZE
         and args.glb_target_faces == PRODUCTION_GLB_TARGET_FACES
     )
-    save_decoded_mode = (
-        "auto" if args.save_decoded is None else ("disk" if args.save_decoded else "in-memory")
-    )
+    save_decoded_mode = "disk" if args.save_decoded else "in-memory"
     print(f"profile={'production-like' if is_production_like else 'custom'}", flush=True)
     print(
         "settings="

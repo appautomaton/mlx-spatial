@@ -54,7 +54,7 @@ from .trellis2_slat import (
 
 TRELLIS2_TEXTURING_DEFAULT_SEED = 42
 TRELLIS2_TEXTURING_DEFAULT_TEXTURE_SIZE = 1024
-TRELLIS2_TEXTURING_DEFAULT_DECODER_TOKEN_LIMIT = 12_000_000
+TRELLIS2_TEXTURING_DEFAULT_DECODER_TOKEN_LIMIT = 1_000_000
 
 _SHAPE_ENCODER_CONFIG_CONVENTION = "shape_encoder.json"
 
@@ -555,7 +555,6 @@ class Trellis2TexturingPipeline:
                         texture_batch_size=texture_result.batch_size,
                         texture_decode_resolution=texture_result.decode_resolution,
                         texture_voxel_size=texture_result.voxel_size,
-                        shape_subdivisions=shape_result.subdivisions,
                         shape_metadata=shape_metadata,
                         texture_metadata=texture_metadata,
                     )
