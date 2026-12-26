@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from pathlib import Path
+import zipfile
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ from mlx_spatial.vggt_omega_colmap import (
     export_vggt_omega_colmap,
     resolve_colmap_image_names,
 )
+from mlx_spatial.vggt_omega_export import export_vggt_omega_scene_npz
 from mlx_spatial.vggt_omega_geometry import (
     quat_to_mat,
     remap_vggt_omega_intrinsics_for_colmap,
@@ -804,3 +806,173 @@ def test_colmap_image_name_disambiguation_and_zero_point_export(tmp_path: Path) 
     q180 = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)  # scalar-last (x=1, y=0, z=0, w=0)
     rot180 = quat_to_mat(q180)[0]
     np.testing.assert_allclose(rot180, _qvec2rotmat_scalar_first(0.0, 1.0, 0.0, 0.0), atol=1e-6)
+
+
+@pytest.mark.parametrize("pixel_center_offset", [0.5, 0.0])
+def test_scene_npz_atomic_compressed_uint8_and_world_points_roundtrip(
+    tmp_path: Path,
+    monkeypatch,
+    pixel_center_offset: float,
+) -> None:
+    """Verify scene.npz is atomic, ZIP_DEFLATED, stores uint8 images, omits world_points, and round-trips."""
+
+    num_frames, height, width = 2, 16, 24
+    rng = np.random.default_rng(123)
+    images_u8_expected = rng.integers(0, 256, size=(num_frames, height, width, 3), dtype=np.uint8)
+    images_f32 = images_u8_expected.astype(np.float32) * np.float32(1.0 / 255.0)
+    valid_masks = np.ones((num_frames, height, width), dtype=np.bool_)
+    pose_enc = np.zeros((num_frames, 9), dtype=np.float32)
+    pose_enc[:, 6] = 1.0
+    pose_enc[:, 7:9] = 1.0
+    ext = np.stack(
+        [
+            _make_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            _make_pose(0.15, -0.25, 0.1, 0.5, -0.2, 0.3),
+        ],
+        axis=0,
+    ).astype(np.float32)
+    intr = np.repeat(
+        np.array([[[28.0, 0.0, width / 2.0], [0.0, 26.0, height / 2.0], [0.0, 0.0, 1.0]]], dtype=np.float32),
+        num_frames,
+        axis=0,
+    )
+    depth = np.linspace(1.2, 4.0, num_frames * height * width, dtype=np.float32).reshape(
+        num_frames, height, width, 1
+    )
+    depth_conf = np.full((num_frames, height, width), 3.5, dtype=np.float32)
+    expected_world_points = unproject_depth_to_world_points(
+        depth,
+        ext,
+        intr,
+        pixel_center_offset=pixel_center_offset,
+    )
+    image_paths = [Path(f"view_{i:02d}.png") for i in range(num_frames)]
+
+    out_dir = tmp_path / f"npz_{pixel_center_offset}"
+    out_path = out_dir / "scene.npz"
+    # Pass deprecated world_points kwarg to verify backward-compatible signature acceptance.
+    written = export_vggt_omega_scene_npz(
+        out_path,
+        images_nhwc=images_f32,
+        valid_masks=valid_masks,
+        pose_enc=pose_enc,
+        extrinsics=ext,
+        intrinsics=intr,
+        depth=depth,
+        depth_conf=depth_conf,
+        world_points=expected_world_points,
+        pixel_center_offset=pixel_center_offset,
+        image_paths=image_paths,
+    )
+    assert written == out_path
+    assert [p.name for p in out_dir.iterdir()] == ["scene.npz"]
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        infos = zf.infolist()
+        assert infos
+        assert all(info.compress_type == zipfile.ZIP_DEFLATED for info in infos)
+
+    with np.load(out_path) as bundle:
+        assert "world_points" not in bundle.files
+        assert "pixel_center_offset" in bundle.files
+        assert bundle["images"].dtype == np.uint8
+        np.testing.assert_array_equal(bundle["images"], images_u8_expected)
+        assert bundle["pixel_center_offset"].dtype == np.float32
+        assert float(bundle["pixel_center_offset"]) == pytest.approx(pixel_center_offset)
+        reconstructed_wp = unproject_depth_to_world_points(
+            bundle["depth"],
+            bundle["extrinsics"],
+            bundle["intrinsics"],
+            pixel_center_offset=float(bundle["pixel_center_offset"]),
+        )
+        np.testing.assert_allclose(reconstructed_wp, expected_world_points, atol=1e-6)
+
+    # Passing uint8 images directly (without world_points) keeps exact uint8 values.
+    u8_path = out_dir / "scene_u8.npz"
+    export_vggt_omega_scene_npz(
+        u8_path,
+        images_nhwc=images_u8_expected,
+        valid_masks=valid_masks,
+        pose_enc=pose_enc,
+        extrinsics=ext,
+        intrinsics=intr,
+        depth=depth,
+        depth_conf=depth_conf,
+        pixel_center_offset=pixel_center_offset,
+        image_paths=image_paths,
+    )
+    with np.load(u8_path) as bundle_u8:
+        assert bundle_u8["images"].dtype == np.uint8
+        np.testing.assert_array_equal(bundle_u8["images"], images_u8_expected)
+
+    # Default pixel_center_offset aligns with pipeline/geometry default (0.5) and honors process umask.
+    default_path = out_dir / "scene_default.npz"
+    export_vggt_omega_scene_npz(
+        default_path,
+        images_nhwc=images_u8_expected,
+        valid_masks=valid_masks,
+        pose_enc=pose_enc,
+        extrinsics=ext,
+        intrinsics=intr,
+        depth=depth,
+        depth_conf=depth_conf,
+        image_paths=image_paths,
+    )
+    with np.load(default_path) as bundle_default:
+        assert float(bundle_default["pixel_center_offset"]) == pytest.approx(0.5)
+    probe_file = out_dir / "umask_probe.bin"
+    probe_file.write_bytes(b"x")
+    assert (default_path.stat().st_mode & 0o777) == (probe_file.stat().st_mode & 0o777)
+    probe_file.unlink()
+    default_path.unlink()
+
+    # Atomic failure safety: an exception mid-write preserves existing scene.npz and leaves no temp files.
+    orig_bytes = out_path.read_bytes()
+
+    def _fail_savez(*args, **kwargs):
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(np, "savez_compressed", _fail_savez)
+    with pytest.raises(OSError, match="simulated write failure"):
+        export_vggt_omega_scene_npz(
+            out_path,
+            images_nhwc=images_f32,
+            valid_masks=valid_masks,
+            pose_enc=pose_enc,
+            extrinsics=ext,
+            intrinsics=intr,
+            depth=depth,
+            depth_conf=depth_conf,
+            pixel_center_offset=pixel_center_offset,
+            image_paths=image_paths,
+        )
+    assert out_path.read_bytes() == orig_bytes
+    assert sorted(p.name for p in out_dir.iterdir()) == ["scene.npz", "scene_u8.npz"]
+
+    with pytest.raises(ValueError, match="pixel_center_offset"):
+        export_vggt_omega_scene_npz(
+            out_path,
+            images_nhwc=images_f32,
+            valid_masks=valid_masks,
+            pose_enc=pose_enc,
+            extrinsics=ext,
+            intrinsics=intr,
+            depth=depth,
+            depth_conf=depth_conf,
+            pixel_center_offset=float("nan"),
+            image_paths=image_paths,
+        )
+
+    with pytest.raises(ValueError, match="pixel_center_offset"):
+        export_vggt_omega_scene_npz(
+            out_path,
+            images_nhwc=images_f32,
+            valid_masks=valid_masks,
+            pose_enc=pose_enc,
+            extrinsics=ext,
+            intrinsics=intr,
+            depth=depth,
+            depth_conf=depth_conf,
+            pixel_center_offset=True,  # type: ignore[arg-type]
+            image_paths=image_paths,
+        )

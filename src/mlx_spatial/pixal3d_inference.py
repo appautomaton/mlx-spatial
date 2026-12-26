@@ -93,7 +93,7 @@ PIXAL3D_DEFAULT_TEXTURE_DECODER_TOKEN_LIMIT = 1_100_000
 PIXAL3D_DEFAULT_TEXTURE_SIZE = 1024
 PIXAL3D_DEFAULT_GLB_TARGET_FACES = OVOXEL_DEFAULT_TARGET_FACES
 PIXAL3D_DEFAULT_NAF_ROOT = NAF_DEFAULT_ROOT
-PIXAL3D_DEFAULT_NAF_COORDINATE_CHUNK_SIZE = 8192
+PIXAL3D_DEFAULT_NAF_COORDINATE_CHUNK_SIZE = 1024
 PIXAL3D_DEFAULT_MOGE_ROOT = SAM3D_MOGE_DEFAULT_ROOT
 PIXAL3D_DEFAULT_MOGE_MEMORY_PROFILE = "balanced"
 
@@ -174,6 +174,7 @@ class Pixal3DInferencePipeline:
         texture_naf_feature_map: mx.array | None = None,
         background_remover: Pixal3DBackgroundRemover | None = None,
         save_decoded: bool | None = None,
+        save_intermediates: bool = False,
     ) -> Pixal3DGenerationResult:
         """Validate Pixal3D inputs and return the current execution boundary."""
 
@@ -184,6 +185,7 @@ class Pixal3DInferencePipeline:
         artifact_dir = output_path.parent
         decoded_dir = artifact_dir / "decoded"
         persist_decoded = should_persist_decoded_ovoxel_artifacts(save_decoded)
+        persist_intermediates = bool(save_intermediates)
         timer = StageTimer()
         metadata = {
             "memory_before": mlx_memory_snapshot().as_dict(),
@@ -199,6 +201,8 @@ class Pixal3DInferencePipeline:
                 "texture_postprocess": "telea",
                 "save_decoded_requested": save_decoded,
                 "persist_decoded_artifacts": persist_decoded,
+                "save_intermediates_requested": persist_intermediates,
+                "persist_intermediate_artifacts": persist_intermediates,
                 "decoded_storage_mode": "disk" if persist_decoded else "in_memory",
             },
             "naf_options": {
@@ -791,6 +795,7 @@ class Pixal3DInferencePipeline:
                     grid_resolution=stage.grid_resolution,
                 )
                 selected = mx.concatenate((selected_lr, naf_projection.features[0]), axis=-1)
+                mx.eval(selected)
                 return (
                     selected,
                     {
@@ -880,7 +885,7 @@ class Pixal3DInferencePipeline:
         completed.append("projection-conditioning:ss")
         timer.end("projection-conditioning:ss", ss_projection_started)
         projection_artifact = None
-        if persist_decoded:
+        if persist_intermediates:
             projection_artifact = write_pixal3d_projection_npz(
                 artifact_dir / "sparse_projection.npz",
                 ss_conditioning,
@@ -1011,7 +1016,7 @@ class Pixal3DInferencePipeline:
             timer.end("sparse-structure-decoding", sparse_decoder_started)
             completed.append("sparse-structure-decoding")
             sparse_structure_artifact = None
-            if persist_decoded:
+            if persist_intermediates:
                 sparse_structure_artifact = write_pixal3d_sparse_structure_npz(
                     artifact_dir / "sparse_structure.npz",
                     decoder_probe.coordinates,
@@ -1221,7 +1226,7 @@ class Pixal3DInferencePipeline:
             )
             completed.append("shape-slat-sampling:512")
             shape_slat_artifact = None
-            if persist_decoded:
+            if persist_intermediates:
                 shape_slat_artifact = write_pixal3d_shape_slat_npz(
                     artifact_dir / "shape_slat_lr.npz",
                     decoder_probe.coordinates,
@@ -1304,7 +1309,7 @@ class Pixal3DInferencePipeline:
             }
             completed.append("shape-slat-cascade:upsample")
             shape_hr_coordinates_artifact = None
-            if persist_decoded:
+            if persist_intermediates:
                 shape_hr_coordinates_artifact = write_pixal3d_shape_hr_coordinates_npz(
                     artifact_dir / "shape_slat_hr_coordinates.npz",
                     hr_selection.coordinates,
@@ -1524,7 +1529,7 @@ class Pixal3DInferencePipeline:
             )
             completed.append("shape-slat-sampling:1024")
             shape_hr_slat_artifact = None
-            if persist_decoded:
+            if persist_intermediates:
                 shape_hr_slat_artifact = write_pixal3d_shape_slat_npz(
                     artifact_dir / "shape_slat_hr.npz",
                     hr_selection.coordinates,
@@ -1735,7 +1740,7 @@ class Pixal3DInferencePipeline:
             )
             completed.append("texture-slat-sampling:1024")
             texture_slat_artifact = None
-            if persist_decoded:
+            if persist_intermediates:
                 texture_slat_artifact = write_pixal3d_texture_slat_npz(
                     artifact_dir / "texture_slat.npz",
                     hr_selection.coordinates,
@@ -2041,7 +2046,6 @@ class Pixal3DInferencePipeline:
                             texture_batch_size=texture_decode.batch_size,
                             texture_decode_resolution=texture_decode.decode_resolution,
                             texture_voxel_size=texture_decode.voxel_size,
-                            shape_subdivisions=shape_decode.subdivisions,
                             shape_metadata=shape_decoder_metadata,
                             texture_metadata=texture_decoder_metadata,
                         )

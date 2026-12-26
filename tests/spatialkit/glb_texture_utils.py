@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import struct
-import zlib
 from dataclasses import dataclass
+
+from mlx_spatial.spatialkit.glb_compare import png_coverage as _spatialkit_png_coverage
 
 
 @dataclass(frozen=True)
@@ -54,53 +55,12 @@ def glb_image_payload(payload: bytes, image_name: str) -> bytes:
 
 
 def png_coverage(png: bytes) -> PngCoverage:
-    assert png[:8] == b"\x89PNG\r\n\x1a\n"
-    pos = 8
-    width = 0
-    height = 0
-    color_type = -1
-    idat = bytearray()
-    while pos < len(png):
-        length = struct.unpack(">I", png[pos : pos + 4])[0]
-        pos += 4
-        chunk_type = png[pos : pos + 4]
-        pos += 4
-        payload = png[pos : pos + length]
-        pos += length + 4
-        if chunk_type == b"IHDR":
-            width, height, bit_depth, color_type, *_ = struct.unpack(">IIBBBBB", payload)
-            assert bit_depth == 8
-            assert color_type in (2, 6)
-        elif chunk_type == b"IDAT":
-            idat.extend(payload)
-        elif chunk_type == b"IEND":
-            break
-    channels = 4 if color_type == 6 else 3
-    raw = zlib.decompress(bytes(idat))
-    row_bytes = width * channels
-    alpha_nonzero = 0
-    rgb_nonzero = 0
-    offset = 0
-    for _ in range(height):
-        filter_type = raw[offset]
-        offset += 1
-        assert filter_type == 0
-        row = raw[offset : offset + row_bytes]
-        offset += row_bytes
-        for pixel in range(0, len(row), channels):
-            r = row[pixel]
-            g = row[pixel + 1]
-            b = row[pixel + 2]
-            a = row[pixel + 3] if channels == 4 else 255
-            if a:
-                alpha_nonzero += 1
-            if r or g or b:
-                rgb_nonzero += 1
+    coverage = _spatialkit_png_coverage(png)
     return PngCoverage(
-        width=width,
-        height=height,
-        channels=channels,
-        pixel_count=width * height,
-        alpha_nonzero_count=alpha_nonzero,
-        rgb_nonzero_count=rgb_nonzero,
+        width=coverage.width,
+        height=coverage.height,
+        channels=coverage.channels,
+        pixel_count=coverage.pixel_count,
+        alpha_nonzero_count=coverage.alpha_nonzero_count,
+        rgb_nonzero_count=coverage.rgb_nonzero_count,
     )

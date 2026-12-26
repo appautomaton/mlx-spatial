@@ -291,7 +291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--save-decoded",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="persist decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+        help="persist decoded O-Voxel NPZ files on disk (default: in-memory, no NPZ writes)",
     )
 
     args = parser.parse_args(argv)

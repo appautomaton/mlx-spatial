@@ -134,6 +134,38 @@ def test_deform_conv_matches_regular_conv_for_zero_offsets_and_unit_masks():
     assert mx.allclose(regular, deform, rtol=1e-3, atol=1e-3).item()
 
 
+def test_deform_conv_per_tap_eval_matches_batched_eval(monkeypatch):
+    import mlx_spatial.trellis2_rmbg_forward as rmbg_forward
+
+    values = mx.arange(1 * 2 * 4 * 4, dtype=mx.float32).reshape(1, 2, 4, 4) / 16.0
+    weight = mx.arange(3 * 2 * 3 * 3, dtype=mx.float32).reshape(3, 2, 3, 3) / 20.0
+    bias = mx.array([0.25, -0.5, 0.75], dtype=mx.float32)
+    offset = mx.sin(mx.arange(1 * 18 * 4 * 4, dtype=mx.float32).reshape(1, 18, 4, 4)) * 0.35
+    mask = mx.sigmoid(mx.cos(mx.arange(1 * 9 * 4 * 4, dtype=mx.float32).reshape(1, 9, 4, 4)))
+
+    eval_calls = 0
+    real_eval = rmbg_forward.mx.eval
+
+    def counting_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(rmbg_forward.mx, "eval", counting_eval)
+
+    batched = _deform_conv2d_nchw(values, weight, bias, offset, mask, padding=1)
+    batched_evals = eval_calls
+
+    eval_calls = 0
+    monkeypatch.setattr(rmbg_forward, "_DEFORM_CONV_PER_TAP_EVAL_ELEMENTS", 1)
+    per_tap = _deform_conv2d_nchw(values, weight, bias, offset, mask, padding=1)
+    per_tap_evals = eval_calls
+
+    assert batched_evals == 1
+    assert per_tap_evals == 9
+    assert mx.allclose(batched, per_tap, rtol=1e-6, atol=1e-6).item()
+
+
 def test_rmbg2_helpers_are_public_exports():
     assert mlx_spatial.Rmbg2KeyInventory is Rmbg2KeyInventory
     assert mlx_spatial.Rmbg2MlxForwardResult is Rmbg2MlxForwardResult
@@ -147,3 +179,41 @@ def test_rmbg2_helpers_are_public_exports():
     assert mlx_spatial.load_rmbg2_tensors is load_rmbg2_tensors
     assert mlx_spatial.remove_background_rmbg2_mlx is remove_background_rmbg2_mlx
     assert mlx_spatial.run_rmbg2_mlx is run_rmbg2_mlx
+
+
+def test_rmbg2_forward_does_not_pin_lru_cache_and_clears_mlx_cache(tmp_path, monkeypatch):
+    from PIL import Image
+    import mlx_spatial.trellis2_rmbg_forward as rmbg_forward
+
+    assert not hasattr(rmbg_forward._load_rmbg2_forward_tensors, "cache_info")
+
+    load_calls: list[str] = []
+    clear_calls = 0
+
+    def fake_load(root):
+        load_calls.append(str(root))
+        return {"dummy": mx.ones((1,), dtype=mx.float32)}
+
+    class FakeBiRefNet:
+        def __init__(self, tensors):
+            self.tensors = tensors
+
+        def __call__(self, x):
+            return mx.zeros((1, 1, 4, 4), dtype=mx.float32)
+
+    def fake_clear():
+        nonlocal clear_calls
+        clear_calls += 1
+
+    monkeypatch.setattr(rmbg_forward, "_load_rmbg2_forward_tensors", fake_load)
+    monkeypatch.setattr(rmbg_forward, "_BiRefNetMlx", FakeBiRefNet)
+    monkeypatch.setattr(rmbg_forward, "clear_mlx_cache", fake_clear)
+
+    image = Image.new("RGB", (8, 8), (64, 128, 192))
+    out1 = remove_background_rmbg2_mlx(image, root=tmp_path)
+    out2 = remove_background_rmbg2_mlx(image, root=tmp_path)
+
+    assert out1.mode == "RGBA" and out1.size == (8, 8)
+    assert out2.mode == "RGBA" and out2.size == (8, 8)
+    assert len(load_calls) == 2
+    assert clear_calls == 2

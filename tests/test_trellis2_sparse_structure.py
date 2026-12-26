@@ -399,3 +399,45 @@ def test_extract_sparse_structure_coordinates_pools_to_target_resolution():
     assert result.target_resolution == 2
     assert result.coordinate_shape == (1, 4)
     assert result.coordinates.tolist() == [[0, 1, 1, 0]]
+
+
+def test_flow_euler_guided_prediction_evals_positive_before_negative(monkeypatch):
+    import mlx_spatial.trellis2_sparse_structure as ss_mod
+
+    events: list[str] = []
+    pos_val = mx.full((1, 2, 2, 2, 2), 3.0, dtype=mx.float32)
+    neg_val = mx.full((1, 2, 2, 2, 2), 1.0, dtype=mx.float32)
+    cond = mx.ones((1, 1, 6), dtype=mx.float32)
+    neg_cond = mx.zeros((1, 1, 6), dtype=mx.float32)
+    real_eval = mx.eval
+
+    def fake_pred(sample, t, conditioning, config, tensors):
+        if conditioning is cond:
+            events.append("pos")
+            return pos_val
+        events.append("neg")
+        return neg_val
+
+    def tracking_eval(*args, **kwargs):
+        if any(arg is pos_val for arg in args):
+            events.append("eval_pos")
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(ss_mod, "_flow_euler_model_prediction", fake_pred)
+    monkeypatch.setattr(ss_mod.mx, "eval", tracking_eval)
+
+    sample = mx.zeros((1, 2, 2, 2, 2), dtype=mx.float32)
+    out = ss_mod._flow_euler_guided_prediction(
+        sample,
+        0.5,
+        cond,
+        neg_cond,
+        _small_sparse_flow_config(),
+        {},
+        guidance_strength=2.5,
+        guidance_rescale=0.0,
+        sigma_min=1e-5,
+    )
+
+    assert events == ["pos", "eval_pos", "neg"]
+    np.testing.assert_allclose(np.array(out), np.full((1, 2, 2, 2, 2), 2.5 * 3.0 - 1.5 * 1.0, dtype=np.float32))

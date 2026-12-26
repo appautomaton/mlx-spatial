@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 from .checkpoint import load_checkpoint_tensors
+from .mlx_memory import clear_mlx_cache
 from .model_assets import RMBG2_ASSETS
 from .trellis2_quantization import Trellis2Weight, trellis2_linear
 from .trellis2_rmbg import _checkpoint_path
@@ -20,6 +21,7 @@ from .trellis2_rmbg import _checkpoint_path
 RMBG2_IMAGE_SIZE = 1024
 RMBG2_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 RMBG2_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_DEFORM_CONV_PER_TAP_EVAL_ELEMENTS = 4_194_304
 
 
 class Rmbg2MlxRuntimeError(RuntimeError):
@@ -53,18 +55,33 @@ def run_rmbg2_mlx(
     """Run local RMBG-2.0 BiRefNet weights in MLX and return the mask and RGBA image."""
 
     rgb = image.convert("RGB")
-    model_input = _prepare_rmbg2_input(rgb)
-    tensors = _load_rmbg2_forward_tensors(Path(root))
+    model_input: mx.array | None = None
+    tensors: dict[str, mx.array] | None = None
+    model: _BiRefNetMlx | None = None
+    logits: mx.array | None = None
+    mask: mx.array | None = None
     try:
-        logits = _BiRefNetMlx(tensors)(model_input)
-    except KeyError as error:
-        raise Rmbg2MlxRuntimeError(f"RMBG-2.0 checkpoint is missing tensor {error}") from error
-    except ValueError as error:
-        raise Rmbg2MlxRuntimeError(str(error)) from error
+        model_input = _prepare_rmbg2_input(rgb)
+        tensors = _load_rmbg2_forward_tensors(Path(root))
+        try:
+            model = _BiRefNetMlx(tensors)
+            logits = model(model_input)
+        except KeyError as error:
+            raise Rmbg2MlxRuntimeError(f"RMBG-2.0 checkpoint is missing tensor {error}") from error
+        except ValueError as error:
+            raise Rmbg2MlxRuntimeError(str(error)) from error
 
-    mask = mx.sigmoid(logits[0, 0])
-    mx.eval(mask)
-    mask_np = np.array(mask, dtype=np.float32)
+        mask = mx.sigmoid(logits[0, 0])
+        mx.eval(mask)
+        mask_np = np.array(mask, dtype=np.float32)
+    finally:
+        mask = None
+        logits = None
+        model = None
+        model_input = None
+        tensors = None
+        clear_mlx_cache()
+
     mask_np = np.clip(mask_np, 0.0, 1.0)
     mask_img = Image.fromarray((mask_np * 255).astype(np.uint8), mode="L")
     mask_img = mask_img.resize(rgb.size)
@@ -73,9 +90,8 @@ def run_rmbg2_mlx(
     return Rmbg2MlxForwardResult(rgba=rgba, mask=mask_img)
 
 
-@lru_cache(maxsize=2)
-def _load_rmbg2_forward_tensors(root: Path) -> dict[str, mx.array]:
-    checkpoint_path = _checkpoint_path(root)
+def _load_rmbg2_forward_tensors(root: str | Path) -> dict[str, mx.array]:
+    checkpoint_path = _checkpoint_path(Path(root).resolve())
     return load_checkpoint_tensors(
         checkpoint_path,
         prefixes=("bb.", "decoder.", "squeeze_module."),
@@ -101,8 +117,10 @@ class _BiRefNetMlx:
 
     def _forward_encoder(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         x1, x2, x3, x4 = _swin_v1_l_forward(x, "bb", self.tensors)
+        mx.eval(x1, x2, x3, x4)
         half = _resize_nchw(x, (int(x.shape[2]) // 2, int(x.shape[3]) // 2))
         x1_half, x2_half, x3_half, x4_half = _swin_v1_l_forward(half, "bb", self.tensors)
+        mx.eval(x1_half, x2_half, x3_half, x4_half)
         x1 = mx.concatenate((x1, _resize_nchw(x1_half, (int(x1.shape[2]), int(x1.shape[3])))), axis=1)
         x2 = mx.concatenate((x2, _resize_nchw(x2_half, (int(x2.shape[2]), int(x2.shape[3])))), axis=1)
         x3 = mx.concatenate((x3, _resize_nchw(x3_half, (int(x3.shape[2]), int(x3.shape[3])))), axis=1)
@@ -116,6 +134,7 @@ class _BiRefNetMlx:
             ),
             axis=1,
         )
+        mx.eval(x1, x2, x3, x4)
         return x1, x2, x3, x4
 
     def _forward_decoder(self, features: tuple[mx.array, mx.array, mx.array, mx.array, mx.array]) -> mx.array:
@@ -124,16 +143,19 @@ class _BiRefNetMlx:
         x4 = mx.concatenate((x4, _simple_convs(_patches_batch(x, x4), "decoder.ipt_blk5", self.tensors)), axis=1)
         p4 = _basic_dec_block(x4, "decoder.decoder_block4", self.tensors)
         p4 = p4 * mx.sigmoid(_conv2d_nchw(_gdt_convs(p4, "decoder.gdt_convs_4", self.tensors), self.tensors["decoder.gdt_convs_attn_4.0.weight"], self.tensors["decoder.gdt_convs_attn_4.0.bias"], padding=0))
+        mx.eval(p4)
         p3_input = _resize_nchw(p4, (int(x3.shape[2]), int(x3.shape[3]))) + _conv2d_nchw(x3, self.tensors["decoder.lateral_block4.conv.weight"], self.tensors["decoder.lateral_block4.conv.bias"], padding=0)
 
         p3_input = mx.concatenate((p3_input, _simple_convs(_patches_batch(x, p3_input), "decoder.ipt_blk4", self.tensors)), axis=1)
         p3 = _basic_dec_block(p3_input, "decoder.decoder_block3", self.tensors)
         p3 = p3 * mx.sigmoid(_conv2d_nchw(_gdt_convs(p3, "decoder.gdt_convs_3", self.tensors), self.tensors["decoder.gdt_convs_attn_3.0.weight"], self.tensors["decoder.gdt_convs_attn_3.0.bias"], padding=0))
+        mx.eval(p3)
         p2_input = _resize_nchw(p3, (int(x2.shape[2]), int(x2.shape[3]))) + _conv2d_nchw(x2, self.tensors["decoder.lateral_block3.conv.weight"], self.tensors["decoder.lateral_block3.conv.bias"], padding=0)
 
         p2_input = mx.concatenate((p2_input, _simple_convs(_patches_batch(x, p2_input), "decoder.ipt_blk3", self.tensors)), axis=1)
         p2 = _basic_dec_block(p2_input, "decoder.decoder_block2", self.tensors)
         p2 = p2 * mx.sigmoid(_conv2d_nchw(_gdt_convs(p2, "decoder.gdt_convs_2", self.tensors), self.tensors["decoder.gdt_convs_attn_2.0.weight"], self.tensors["decoder.gdt_convs_attn_2.0.bias"], padding=0))
+        mx.eval(p2)
         p1_input = _resize_nchw(p2, (int(x1.shape[2]), int(x1.shape[3]))) + _conv2d_nchw(x1, self.tensors["decoder.lateral_block2.conv.weight"], self.tensors["decoder.lateral_block2.conv.bias"], padding=0)
 
         p1_input = mx.concatenate((p1_input, _simple_convs(_patches_batch(x, p1_input), "decoder.ipt_blk2", self.tensors)), axis=1)
@@ -172,7 +194,9 @@ def _swin_v1_l_forward(x: mx.array, prefix: str, tensors: dict[str, mx.array]) -
         )
         normed = _layer_norm(x_out, tensors[f"{prefix}.norm{layer_index}.weight"], tensors[f"{prefix}.norm{layer_index}.bias"])
         out = mx.reshape(normed, (int(normed.shape[0]), out_h, out_w, dims[layer_index]))
-        outputs.append(mx.transpose(out, (0, 3, 1, 2)))
+        stage_out = mx.transpose(out, (0, 3, 1, 2))
+        mx.eval(stage_out, x)
+        outputs.append(stage_out)
 
     return tuple(outputs)
 
@@ -224,6 +248,7 @@ def _swin_basic_layer(
             shift_size=shift_size,
             attn_mask=attn_mask,
         )
+        mx.eval(x)
     x_out = x
     if not downsample:
         return x_out, height, width, x, height, width
@@ -376,27 +401,34 @@ def _basic_dec_block(x: mx.array, prefix: str, tensors: dict[str, mx.array]) -> 
     x = _conv2d_nchw(x, tensors[f"{prefix}.conv_in.weight"], tensors[f"{prefix}.conv_in.bias"])
     x = _batch_norm_nchw(x, prefix=f"{prefix}.bn_in", tensors=tensors)
     x = _relu(x)
+    mx.eval(x)
     x = _aspp_deformable(x, f"{prefix}.dec_att", tensors)
     x = _conv2d_nchw(x, tensors[f"{prefix}.conv_out.weight"], tensors[f"{prefix}.conv_out.bias"])
-    return _batch_norm_nchw(x, prefix=f"{prefix}.bn_out", tensors=tensors)
+    out = _batch_norm_nchw(x, prefix=f"{prefix}.bn_out", tensors=tensors)
+    mx.eval(out)
+    return out
 
 
 def _aspp_deformable(x: mx.array, prefix: str, tensors: dict[str, mx.array]) -> mx.array:
     branch_1 = _aspp_deformable_module(x, f"{prefix}.aspp1", tensors, padding=0)
-    branches = [
-        _aspp_deformable_module(x, f"{prefix}.aspp_deforms.0", tensors, padding=0),
-        _aspp_deformable_module(x, f"{prefix}.aspp_deforms.1", tensors, padding=1),
-        _aspp_deformable_module(x, f"{prefix}.aspp_deforms.2", tensors, padding=3),
-    ]
+    mx.eval(branch_1)
+    branches: list[mx.array] = []
+    for branch_index, padding in ((0, 0), (1, 1), (2, 3)):
+        branch = _aspp_deformable_module(x, f"{prefix}.aspp_deforms.{branch_index}", tensors, padding=padding)
+        mx.eval(branch)
+        branches.append(branch)
     pooled = mx.mean(x, axis=(2, 3), keepdims=True)
     pooled = _conv2d_nchw(pooled, tensors[f"{prefix}.global_avg_pool.1.weight"], tensors.get(f"{prefix}.global_avg_pool.1.bias"), padding=0)
     pooled = _batch_norm_nchw(pooled, prefix=f"{prefix}.global_avg_pool.2", tensors=tensors)
     pooled = _relu(pooled)
     pooled = _resize_nchw(pooled, (int(branch_1.shape[2]), int(branch_1.shape[3])))
+    mx.eval(pooled)
     x = mx.concatenate((branch_1, *branches, pooled), axis=1)
     x = _conv2d_nchw(x, tensors[f"{prefix}.conv1.weight"], tensors.get(f"{prefix}.conv1.bias"), padding=0)
     x = _batch_norm_nchw(x, prefix=f"{prefix}.bn1", tensors=tensors)
-    return _relu(x)
+    out = _relu(x)
+    mx.eval(out)
+    return out
 
 
 def _aspp_deformable_module(x: mx.array, prefix: str, tensors: dict[str, mx.array], *, padding: int) -> mx.array:
@@ -408,6 +440,7 @@ def _aspp_deformable_module(x: mx.array, prefix: str, tensors: dict[str, mx.arra
 def _deformable_conv2d_forward(x: mx.array, prefix: str, tensors: dict[str, mx.array], *, padding: int) -> mx.array:
     offset = _conv2d_nchw(x, tensors[f"{prefix}.offset_conv.weight"], tensors[f"{prefix}.offset_conv.bias"], padding=padding)
     modulator = 2.0 * mx.sigmoid(_conv2d_nchw(x, tensors[f"{prefix}.modulator_conv.weight"], tensors[f"{prefix}.modulator_conv.bias"], padding=padding))
+    mx.eval(offset, modulator)
     return _deform_conv2d_nchw(
         x,
         tensors[f"{prefix}.regular_conv.weight"],
@@ -442,6 +475,7 @@ def _deform_conv2d_nchw(
     base_y = mx.arange(out_h, dtype=mx.float32)[None, :, None]
     base_x = mx.arange(out_w, dtype=mx.float32)[None, None, :]
     output = mx.zeros((batch * out_h * out_w, out_channels), dtype=x.dtype)
+    per_tap_eval = batch * max(channels, out_channels) * out_h * out_w >= _DEFORM_CONV_PER_TAP_EVAL_ELEMENTS
     for ky in range(kernel_h):
         for kx in range(kernel_w):
             kernel_index = ky * kernel_w + kx
@@ -452,6 +486,10 @@ def _deform_conv2d_nchw(
             sampled = mx.reshape(mx.transpose(sampled, (0, 2, 3, 1)), (batch * out_h * out_w, channels))
             kernel_weight = weight[:, :, ky, kx]
             output = output + sampled @ mx.transpose(kernel_weight)
+            if per_tap_eval:
+                mx.eval(output)
+    if not per_tap_eval:
+        mx.eval(output)
     if bias is not None:
         output = output + bias
     output = mx.reshape(output, (batch, out_h, out_w, out_channels))

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import mlx.core as mx
 
+import mlx_spatial.gs_rasterize as gs_rasterize
 from mlx_spatial.gs_rasterize import (
     GaussianRasterizeResult,
     GaussianSplatRenderer,
@@ -268,3 +269,37 @@ def _alpha_variance(alpha: np.ndarray) -> tuple[float, float]:
     var_x = float((alpha * (xx - mean_x) ** 2).sum() / total)
     var_y = float((alpha * (yy - mean_y) ** 2).sum() / total)
     return var_x, var_y
+
+
+def test_gaussian_splat_renderer_reuses_module_cached_metal_kernel(monkeypatch):
+    sentinel = object()
+    kernel_builds = 0
+    source_reads = 0
+
+    def fake_load_source() -> str:
+        nonlocal source_reads
+        source_reads += 1
+        return "// fake kernel source"
+
+    def fake_metal_kernel(**_kwargs):
+        nonlocal kernel_builds
+        kernel_builds += 1
+        return sentinel
+
+    gs_rasterize._gs_rasterize_metal_kernel.cache_clear()
+    try:
+        monkeypatch.setattr(gs_rasterize, "_load_metal_source", fake_load_source)
+        monkeypatch.setattr(gs_rasterize.mx.fast, "metal_kernel", fake_metal_kernel)
+
+        first = GaussianSplatRenderer(use_metal=True)
+        second = GaussianSplatRenderer(use_metal=True)
+
+        first_kernel = first._metal_kernel()
+        second_kernel = second._metal_kernel()
+
+        assert first_kernel is sentinel
+        assert second_kernel is first_kernel
+        assert kernel_builds == 1
+        assert source_reads == 1
+    finally:
+        gs_rasterize._gs_rasterize_metal_kernel.cache_clear()

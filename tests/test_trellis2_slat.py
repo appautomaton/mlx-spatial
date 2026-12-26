@@ -352,3 +352,48 @@ def test_slat_attention_blocks_above_exact_token_guard():
 
     with pytest.raises(ValueError, match="exact full SLat self-attention"):
         _slat_self_attention_kernel(query, query, query, coordinates, head_dim=2)
+
+
+def test_flow_euler_guided_slat_prediction_evals_positive_before_negative(monkeypatch):
+    import numpy as np
+    import mlx_spatial.trellis2_slat as slat_mod
+
+    events: list[str] = []
+    pos_val = mx.full((2, 32), 4.0, dtype=mx.float32)
+    neg_val = mx.full((2, 32), 1.0, dtype=mx.float32)
+    cond = mx.ones((1, 1, 1024), dtype=mx.float32)
+    neg_cond = mx.zeros((1, 1, 1024), dtype=mx.float32)
+    real_eval = mx.eval
+
+    def fake_pred(sample, coordinates, t, conditioning, config, tensors, *, concat_features=None):
+        if conditioning is cond:
+            events.append("pos")
+            return pos_val
+        events.append("neg")
+        return neg_val
+
+    def tracking_eval(*args, **kwargs):
+        if any(arg is pos_val for arg in args):
+            events.append("eval_pos")
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(slat_mod, "_flow_euler_slat_model_prediction", fake_pred)
+    monkeypatch.setattr(slat_mod.mx, "eval", tracking_eval)
+
+    sample = mx.zeros((2, 32), dtype=mx.float32)
+    coords = mx.array([[0, 0, 0, 0], [0, 0, 0, 1]], dtype=mx.int32)
+    out = slat_mod._flow_euler_guided_slat_prediction(
+        sample,
+        coords,
+        0.5,
+        cond,
+        neg_cond,
+        _small_slat_config(),
+        {},
+        guidance_strength=3.0,
+        guidance_rescale=0.0,
+        sigma_min=1e-5,
+    )
+
+    assert events == ["pos", "eval_pos", "neg"]
+    np.testing.assert_allclose(np.array(out), np.full((2, 32), 3.0 * 4.0 - 2.0 * 1.0, dtype=np.float32))

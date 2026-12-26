@@ -14,6 +14,7 @@ diff-gaussian-rasterization, or CUDA dependency.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -70,9 +71,10 @@ class _ProjectedGaussians:
 class GaussianSplatRenderer:
     """Small deterministic Gaussian splat renderer with an optional Metal path.
 
-    The Metal kernel is cached per renderer instance. If ``allow_cpu_fallback``
-    is true, runtime Metal failures fall back to the NumPy reference path and
-    mark ``metadata["backend"]`` as ``"cpu"`` with a ``metal_error`` note.
+    The Metal kernel is cached at module scope and shared across renderer
+    instances. If ``allow_cpu_fallback`` is true, runtime Metal failures fall
+    back to the NumPy reference path and mark ``metadata["backend"]`` as
+    ``"cpu"`` with a ``metal_error`` note.
     """
 
     def __init__(
@@ -188,27 +190,7 @@ class GaussianSplatRenderer:
 
     def _metal_kernel(self) -> Any:
         if self._kernel is None:
-            source = _load_metal_source()
-            self._kernel = mx.fast.metal_kernel(
-                name="mlx_spatial_gs_rasterize",
-                input_names=[
-                    "centers_xy",
-                    "depths",
-                    "conics",
-                    "radii",
-                    "colors",
-                    "opacities",
-                    "gaussian_count",
-                    "width",
-                    "height",
-                    "min_alpha",
-                    "mahalanobis_clip_sq",
-                ],
-                output_names=["rgba", "depth"],
-                source=source,
-                ensure_row_contiguous=True,
-                atomic_outputs=False,
-            )
+            self._kernel = _gs_rasterize_metal_kernel()
         return self._kernel
 
 
@@ -595,6 +577,30 @@ def _validate_image_size(image_size: tuple[int, int]) -> tuple[int, int]:
     if height <= 0 or width <= 0:
         raise ValueError(f"image_size dimensions must be positive, got {image_size}")
     return height, width
+
+
+@lru_cache(maxsize=1)
+def _gs_rasterize_metal_kernel() -> Any:
+    return mx.fast.metal_kernel(
+        name="mlx_spatial_gs_rasterize",
+        input_names=[
+            "centers_xy",
+            "depths",
+            "conics",
+            "radii",
+            "colors",
+            "opacities",
+            "gaussian_count",
+            "width",
+            "height",
+            "min_alpha",
+            "mahalanobis_clip_sq",
+        ],
+        output_names=["rgba", "depth"],
+        source=_load_metal_source(),
+        ensure_row_contiguous=True,
+        atomic_outputs=False,
+    )
 
 
 def _load_metal_source() -> str:

@@ -121,6 +121,7 @@ def test_build_in_memory_decoded_ovoxel_accepts_bfloat16_and_rejects_bad_coords_
     )
     assert decoded.shape_fields.dtype == np.float32
     assert decoded.texture_attributes.dtype == np.float32
+    assert decoded.shape_metadata["subdivision_shapes"] == ()
 
     with pytest.raises(ValueError, match="integer dtype"):
         build_in_memory_decoded_ovoxel(

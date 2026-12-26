@@ -74,8 +74,8 @@ reference UV unwrap, MLX QEM simplification, and Metal PBR texture baking. Do no
 tests.
 
 The textured pipeline prepares decoded O-Voxel shape/PBR buffers (kept in memory
-on Macs above 64 GiB of unified memory, or spilled to `decoded/*.npz` at or
-below 64 GiB or when `--save-decoded` is passed), releases inference tensors,
+by default across all unified-memory tiers, or written to `decoded/*.npz` when
+`--save-decoded` is explicitly passed), releases inference tensors,
 and calls the same integrated SpatialKit exporter as Pixal3D. The current
 production policy uses the narrow-band remesh, MLX QEM, native reference UV
 unwrap, Telea postprocessing, and Metal texture stages. The remesh is an
@@ -94,12 +94,10 @@ outputs/trellis2/<run>/
   trace.json
 ```
 
-On Macs with 64 GiB or less of unified memory, or when `--save-decoded` is
-passed, textured runs also persist `decoded/shape_decoder_fields.npz` and
-`decoded/texture_decoder_pbr.npz` before releasing MLX memory. On Macs above
-64 GiB, decoded O-Voxel buffers stay in memory by default to avoid unnecessary
-SSD writes (pass `--save-decoded` to keep them, or `--no-save-decoded` to
-force in-memory export on smaller machines).
+By default across all unified-memory tiers, decoded O-Voxel buffers stay in
+memory to avoid unnecessary SSD writes. Pass `--save-decoded` when you want to
+persist `decoded/shape_decoder_fields.npz` and `decoded/texture_decoder_pbr.npz`
+before releasing MLX memory.
 
 Shape-only runs write:
 

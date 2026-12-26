@@ -2,8 +2,11 @@ import numpy as np
 import mlx.core as mx
 
 from mlx_spatial.sam3d_mesh import (
+    _FLEXICUBES_CHECK_TABLE,
+    _MESH_CUBE_CORNERS_3D,
     Sam3dFlexiCubesDualVertexCandidates,
     Sam3dFlexiCubesSurfaceEdges,
+    _scan_sam3d_flexicubes_surface_cubes_from_sdf,
     activate_sam3d_flexicubes_weights,
     assemble_sam3d_mesh_fields,
     compute_sam3d_flexicubes_case_ids,
@@ -550,3 +553,146 @@ def test_fill_sam3d_mesh_holes_no_boundary_returns_unchanged():
     assert stats["filled_loops"] == 0
     np.testing.assert_array_equal(new_verts, vertices)
     np.testing.assert_array_equal(new_faces, faces)
+
+
+def test_sam3d_dense_cube_vertex_indices_matches_explicit_corner_coordinates_in_int32():
+    for res in (1, 2, 4):
+        cube_idx = sam3d_dense_cube_vertex_indices(res)
+        assert cube_idx.dtype == np.int32
+        assert cube_idx.shape == (res**3, 8)
+
+        res_v = res + 1
+        expected = np.empty((res**3, 8), dtype=np.int64)
+        row = 0
+        for x in range(res):
+            for y in range(res):
+                for z in range(res):
+                    for corner, (dx, dy, dz) in enumerate(_MESH_CUBE_CORNERS_3D):
+                        expected[row, corner] = (x + int(dx)) * (res_v**2) + (y + int(dy)) * res_v + (z + int(dz))
+                    row += 1
+        np.testing.assert_array_equal(cube_idx, expected)
+
+
+def test_sdf_slice_surface_scan_and_sparse_case_ids_match_dense_reference():
+    def reference_case_ids(occupancy: np.ndarray, surf_mask: np.ndarray, res: int) -> np.ndarray:
+        corner_ids = (2 ** np.arange(8, dtype=np.int64)).astype(np.int64)
+        case_ids = (occupancy[surf_mask].astype(np.int64) * corner_ids[None, :]).sum(axis=1)
+        problem_config = _FLEXICUBES_CHECK_TABLE[case_ids]
+        to_check = problem_config[:, 0] == 1
+        if not np.any(to_check):
+            return case_ids
+        problem_full = np.zeros((res, res, res, 5), dtype=np.int64)
+        cube_ids = np.arange(res**3, dtype=np.int64)
+        all_coords = np.stack((cube_ids // (res**2), (cube_ids // res) % res, cube_ids % res), axis=1)
+        problem_coords = all_coords[surf_mask][to_check]
+        checked = problem_config[to_check]
+        problem_full[problem_coords[:, 0], problem_coords[:, 1], problem_coords[:, 2]] = checked
+        adj = problem_coords + checked[:, 1:4]
+        in_range = np.all((adj >= 0) & (adj < res), axis=1)
+        if np.any(in_range):
+            adj_cfg = problem_full[adj[in_range, 0], adj[in_range, 1], adj[in_range, 2]]
+            invert = adj_cfg[:, 0] == 1
+            if np.any(invert):
+                positions = np.nonzero(to_check)[0][in_range][invert]
+                case_ids[positions] = checked[in_range][invert, -1]
+        return case_ids
+
+    # Deterministic adjacent ambiguous pair (cases 159 -> 96 and 249 -> 6).
+    res_pair = 2
+    sdf_pair = np.full((res_pair + 1, res_pair + 1, res_pair + 1), -1.0, dtype=np.float32)
+    sdf_pair[1, 0, 1] = 1.0
+    sdf_pair[0, 1, 1] = 1.0
+    sdf_pair_flat = sdf_pair.reshape(-1)
+    dense_idx_pair = sam3d_dense_cube_vertex_indices(res_pair)
+    dense_surf_pair = identify_sam3d_flexicubes_surface_cubes(sdf_pair_flat, dense_idx_pair)
+    scan_mask, scan_indices, _, scan_occ = _scan_sam3d_flexicubes_surface_cubes_from_sdf(sdf_pair_flat, res_pair)
+
+    np.testing.assert_array_equal(scan_mask, dense_surf_pair.mask)
+    np.testing.assert_array_equal(scan_indices, dense_surf_pair.indices)
+    np.testing.assert_array_equal(scan_occ, dense_surf_pair.occupancy[dense_surf_pair.mask])
+
+    actual_pair_cases = compute_sam3d_flexicubes_case_ids(dense_surf_pair.occupancy, dense_surf_pair.mask, res_pair)
+    expected_pair_cases = reference_case_ids(dense_surf_pair.occupancy, dense_surf_pair.mask, res_pair)
+    np.testing.assert_array_equal(actual_pair_cases, expected_pair_cases)
+    assert actual_pair_cases[0] == 96
+    assert actual_pair_cases[1] == 6
+
+    # Randomized res=6 grid exercising mixed boundaries and ambiguous neighbors.
+    res = 6
+    rng = np.random.default_rng(7)
+    sdf = rng.choice(np.array([-1.0, 0.0, 1.0], dtype=np.float32), size=((res + 1) ** 3,))
+    dense_idx = sam3d_dense_cube_vertex_indices(res)
+    dense_surf = identify_sam3d_flexicubes_surface_cubes(sdf, dense_idx)
+    scan_mask, scan_indices, _, scan_occ = _scan_sam3d_flexicubes_surface_cubes_from_sdf(sdf, res)
+
+    np.testing.assert_array_equal(scan_mask, dense_surf.mask)
+    np.testing.assert_array_equal(scan_indices, dense_surf.indices)
+    np.testing.assert_array_equal(scan_occ, dense_surf.occupancy[dense_surf.mask])
+
+    actual_cases = compute_sam3d_flexicubes_case_ids(dense_surf.occupancy, dense_surf.mask, res)
+    sparse_cases = compute_sam3d_flexicubes_case_ids(scan_occ, scan_mask, res)
+    expected_cases = reference_case_ids(dense_surf.occupancy, dense_surf.mask, res)
+    np.testing.assert_array_equal(actual_cases, expected_cases)
+    np.testing.assert_array_equal(sparse_cases, expected_cases)
+
+
+def test_flexicubes_guard_uses_actual_surface_cube_count_instead_of_worst_case_dense():
+    res = 8
+    origin = 3
+    coords = np.array(
+        [
+            [0, origin + dx, origin + dy, origin + dz]
+            for dx in (0, 1)
+            for dy in (0, 1)
+            for dz in (0, 1)
+        ],
+        dtype=np.int32,
+    )
+    feats = np.zeros((8, 53), dtype=np.float32)
+    feats[:, :8] = 2.0
+    for row, coord in enumerate(coords[:, 1:] - origin):
+        local_corner = tuple(1 - coord)
+        corner_index = int(local_corner[0] + local_corner[1] * 2 + local_corner[2] * 4)
+        feats[row, corner_index] = -2.0
+    assembled = assemble_sam3d_mesh_fields(coords, feats, extraction_resolution=res, use_color=False)
+    assert assembled.ready is True
+    assert assembled.fields is not None
+
+    worst_case_bytes = estimate_sam3d_flexicubes_bytes(res)["estimated_flexicubes_bytes"]
+    actual_surface_bytes = estimate_sam3d_flexicubes_bytes(res, surface_cube_count=8)["estimated_flexicubes_bytes"]
+    assert actual_surface_bytes < worst_case_bytes
+
+    allowed = extract_sam3d_mesh(
+        assembled.fields,
+        extraction_resolution=res,
+        max_flexicubes_bytes=actual_surface_bytes,
+    )
+    assert allowed.ready is True
+    assert allowed.blocker is None
+    assert allowed.metadata["surface_cube_count"] == 8
+    assert allowed.vertices is not None and allowed.vertices.shape[0] > 0
+    assert allowed.faces is not None and allowed.faces.shape[0] > 0
+
+    blocked = extract_sam3d_mesh(
+        assembled.fields,
+        extraction_resolution=res,
+        max_flexicubes_bytes=actual_surface_bytes - 1,
+    )
+    assert blocked.ready is False
+    assert blocked.blocker is not None
+    assert blocked.blocker.operation == "estimate SAM3D FlexiCubes intermediate arrays"
+    assert blocked.blocker.metadata["surface_cube_count"] == 8
+    assert blocked.blocker.metadata["estimated_flexicubes_bytes"] == actual_surface_bytes
+
+    scan_only_bytes = estimate_sam3d_flexicubes_bytes(res, surface_cube_count=0, surface_edge_count=0)[
+        "estimated_flexicubes_bytes"
+    ]
+    pre_blocked = extract_sam3d_mesh(
+        assembled.fields,
+        extraction_resolution=res,
+        max_flexicubes_bytes=scan_only_bytes - 1,
+    )
+    assert pre_blocked.ready is False
+    assert pre_blocked.blocker is not None
+    assert "surface_cube_count" not in pre_blocked.blocker.metadata
+    assert pre_blocked.blocker.metadata["estimated_flexicubes_bytes"] == scan_only_bytes

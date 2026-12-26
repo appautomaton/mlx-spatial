@@ -29,6 +29,7 @@ from .vggt_omega_stitch import (
     VGGT_OMEGA_RECOMMENDED_WINDOW_OVERLAP,
     VGGT_OMEGA_RECOMMENDED_WINDOW_SIZE,
 )
+from .vggt_omega_video import DEFAULT_VIDEO_MAX_FRAMES
 
 
 def _parse_csv_prefixes(raw: str | None) -> tuple[str, ...]:
@@ -69,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument(
         "--output-dir",
         default=None,
-        help="Directory for cameras.json, scene.npz, points.ply, scene.glb, trace.json, and optional colmap/sparse/0/.",
+        help="Directory for cameras.json, points.ply, scene.glb, trace.json, and optional scene.npz / colmap/sparse/0/.",
     )
     p_rec.add_argument("--precision", default="bf16", choices=VGGT_OMEGA_PRECISIONS)
     p_rec.add_argument("--group-size", type=int, default=64, choices=VGGT_OMEGA_VALID_GROUP_SIZES)
@@ -86,7 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--resolution", type=int, default=VGGT_OMEGA_DEFAULT_IMAGE_RESOLUTION)
     p_rec.add_argument("--mode", default="balanced", choices=VGGT_OMEGA_RESIZE_MODES)
     p_rec.add_argument("--stride", type=int, default=1)
-    p_rec.add_argument("--max-frames", type=int, default=None)
+    p_rec.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help=(
+            f"Maximum frames to ingest (video defaults to {DEFAULT_VIDEO_MAX_FRAMES}; "
+            "pass 0 for unlimited)."
+        ),
+    )
     p_rec.add_argument(
         "--video-fps",
         type=float,
@@ -145,7 +154,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum exported cloud vertices shared across PLY/GLB/COLMAP (pass 0 for unlimited).",
     )
     p_rec.add_argument("--staged-unload", action="store_true")
-    p_rec.add_argument("--no-npz", action="store_true")
+    p_rec.add_argument(
+        "--export-npz",
+        dest="export_npz",
+        action="store_true",
+        help="Opt in to writing compressed scene.npz (uint8 images + depth/cameras, omitting recomputable world_points).",
+    )
+    p_rec.add_argument(
+        "--no-npz",
+        dest="export_npz",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Skip writing scene.npz (default; kept for backward compatibility).",
+    )
+    p_rec.set_defaults(export_npz=False)
     p_rec.add_argument("--no-ply", action="store_true")
     p_rec.add_argument("--no-glb", action="store_true", help="Skip writing scene.glb.")
     p_rec.add_argument(
@@ -268,6 +290,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "reconstruct":
         if args.export_colmap and not args.output_dir:
             parser.error("--export-colmap requires --output-dir")
+        if args.export_npz and not args.output_dir:
+            parser.error("--export-npz requires --output-dir")
         max_points = None if args.max_points == 0 else args.max_points
         frame_batch_size = None if args.frame_batch_size == 0 else args.frame_batch_size
         edge_rtol = None if args.no_edge_filter else args.edge_rtol
@@ -296,7 +320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     frames_chunk_size=args.frames_chunk_size,
                     pixel_center_offset=args.pixel_center_offset,
                     output_dir=args.output_dir,
-                    export_npz=not args.no_npz,
+                    export_npz=args.export_npz,
                     export_ply=not args.no_ply,
                     export_glb=not args.no_glb,
                     frustum_scale=args.frustum_scale,

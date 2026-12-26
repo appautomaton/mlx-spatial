@@ -762,6 +762,8 @@ def _patch_textured_glb_exact_slat_fixtures(
         )
         diagnostics_path.write_text("{}", encoding="utf-8")
         calls["decoded_source"] = decoded_dir
+        if isinstance(decoded_dir, DecodedOVoxelHandoff) and decoded_dir.inputs is not None:
+            calls["in_memory_shape_subdivision_shapes"] = decoded_dir.inputs.shape_metadata.get("subdivision_shapes")
         if not isinstance(decoded_dir, (DecodedOVoxelInputs, DecodedOVoxelHandoff)):
             calls["decoded_dir"] = Path(decoded_dir)
         calls["glb_output_path"] = Path(output_path)
@@ -1132,6 +1134,7 @@ def test_generate_textured_glb_auto_uses_in_memory_above_64gb(tmp_path, monkeypa
     assert "decoded-artifact-write" not in result.trace.completed_stages
     assert isinstance(calls["decoded_source"], DecodedOVoxelHandoff)
     assert calls["decoded_source"].inputs is None
+    assert calls["in_memory_shape_subdivision_shapes"] == ()
     assert "decoded_dir" not in calls
     assert not (tmp_path / "outputs/trellis2/decoded").exists()
     assert list((tmp_path / "outputs/trellis2").rglob("*.npz")) == []
@@ -1166,7 +1169,7 @@ def test_generate_textured_glb_in_memory_bundle_error_returns_structured_blocker
     assert "invalid in-memory buffer" in result.trace.blocker.reason
 
 
-def test_generate_textured_glb_auto_persists_decoded_at_or_below_64gb(tmp_path, monkeypatch):
+def test_generate_textured_glb_auto_stays_in_memory_at_or_below_64gb(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mlx_memory, "mlx_total_memory_bytes", lambda: 64 * 1024**3)
     _write_textured_trellis2_root(tmp_path / "trellis")
@@ -1185,10 +1188,83 @@ def test_generate_textured_glb_auto_persists_decoded_at_or_below_64gb(tmp_path, 
     )
 
     assert result.ready
-    assert "decoded-artifact-write" in result.trace.completed_stages
-    assert calls["decoded_dir"] == Path("outputs/trellis2/decoded")
-    assert (tmp_path / "outputs/trellis2/decoded/shape_decoder_fields.npz").is_file()
-    assert (tmp_path / "outputs/trellis2/decoded/texture_decoder_pbr.npz").is_file()
+    assert "decoded-artifact-write" not in result.trace.completed_stages
+    assert isinstance(calls["decoded_source"], DecodedOVoxelHandoff)
+    assert calls["decoded_source"].inputs is None
+    assert calls["in_memory_shape_subdivision_shapes"] == ()
+    assert "decoded_dir" not in calls
+    assert not (tmp_path / "outputs/trellis2/decoded").exists()
+    assert list((tmp_path / "outputs/trellis2").rglob("*.npz")) == []
+
+
+def test_generate_shape_obj_clears_mlx_cache_after_each_stage(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_textured_trellis2_root(tmp_path / "trellis")
+    image = tmp_path / "image.png"
+    _write_rgba_foreground(image)
+    _patch_textured_glb_exact_slat_fixtures(
+        monkeypatch,
+        expected_pipeline_type="512",
+        expected_texture_model="tex_slat_flow_model_512",
+    )
+    clear_calls = 0
+
+    def counting_clear():
+        nonlocal clear_calls
+        clear_calls += 1
+
+    monkeypatch.setattr(trellis2_inference, "clear_mlx_cache", counting_clear)
+    monkeypatch.setattr(
+        trellis2_inference,
+        "flexi_dual_grid_fields_to_mesh",
+        lambda *_args, **_kwargs: SimpleNamespace(vertices=np.zeros((3, 3), dtype=np.float32), faces=np.array([[0, 1, 2]], dtype=np.int32)),
+    )
+    monkeypatch.setattr(
+        trellis2_inference,
+        "fill_flexible_dual_grid_mesh_holes",
+        lambda mesh: (
+            mesh,
+            SimpleNamespace(
+                boundary_edges_before=0,
+                clean_boundary_loops=0,
+                filled_loops=0,
+                skipped_large_loops=0,
+                skipped_complex_components=0,
+                vertices_added=0,
+                faces_added=0,
+            ),
+        ),
+    )
+
+    def fake_write_obj(_mesh, output_path):
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+        return SimpleNamespace(path=out, bytes_written=out.stat().st_size)
+
+    monkeypatch.setattr(trellis2_inference, "write_flexible_dual_grid_obj", fake_write_obj)
+
+    result = Trellis2InferencePipeline(tmp_path / "trellis").generate_shape_obj(
+        image,
+        output_path="outputs/trellis2/demo.obj",
+        pipeline_type="512",
+        retain_trace_payloads=False,
+    )
+
+    assert result.ready
+    assert result.trace.completed_stages == (
+        "input-image",
+        "asset-config-validation",
+        "checkpoint-probe-readiness",
+        "image-preprocessing-background",
+        "image-conditioning",
+        "sparse-structure-sampling",
+        "shape-slat-sampling",
+        "shape-decoder",
+        "mesh-export",
+    )
+    # dinov3, sparse-structure-sampling, sparse-structure-decoding, shape-slat-sampling, shape-decoder, mesh-export
+    assert clear_calls == 6
 
 
 def test_inference_helpers_are_public_exports():

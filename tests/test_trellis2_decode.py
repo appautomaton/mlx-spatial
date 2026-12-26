@@ -450,3 +450,167 @@ def test_decode_latents_probe_validates_both_decoders_and_blocks_at_shape_stack(
 def _reference_layer_norm(values, eps=1e-5):
     centered = values - values.mean(axis=-1, keepdims=True)
     return centered / np.sqrt(np.mean(centered * centered, axis=-1, keepdims=True) + eps)
+
+
+def test_spatial_to_channel_and_channel_to_spatial_vectorized_parity():
+    from mlx_spatial.trellis2_decode import _channel_to_spatial, _spatial_to_channel
+
+    coords_list = [
+        [1, 3, 2, 1],
+        [0, 3, 2, 1],
+        [0, 2, 2, 0],
+        [0, 0, 1, 0],
+        [0, 1, 1, 1],
+        [1, 2, 3, 0],
+    ]
+    rng = np.random.default_rng(17)
+    feats_np = rng.standard_normal((len(coords_list), 8)).astype(np.float32)
+    coords = mx.array(coords_list, dtype=mx.int32)
+    feats = mx.array(feats_np, dtype=mx.float32)
+
+    down_coords, down_feats = _spatial_to_channel(coords, feats)
+
+    # Exact reference matching legacy Python dict/set implementation
+    parent_keys = sorted({(b, z // 2, y // 2, x // 2) for b, z, y, x in coords_list})
+    parent_index = {key: idx for idx, key in enumerate(parent_keys)}
+    expected_s2c = np.zeros((len(parent_keys), feats_np.shape[1] * 8), dtype=np.float32)
+    for row_index, (b, z, y, x) in enumerate(coords_list):
+        child = (z % 2) + 2 * (y % 2) + 4 * (x % 2)
+        start = child * feats_np.shape[1]
+        expected_s2c[parent_index[(b, z // 2, y // 2, x // 2)], start : start + feats_np.shape[1]] = feats_np[row_index]
+
+    assert np.array_equal(np.asarray(down_coords), np.asarray(parent_keys, dtype=np.int32))
+    np.testing.assert_allclose(np.asarray(down_feats), expected_s2c, atol=0.0, rtol=0.0)
+
+    subdiv_np = np.array(
+        [
+            [True, False, True, False, False, False, False, True],
+            [False, True, False, True, True, False, False, False],
+            [False, False, False, False, False, True, True, False],
+        ],
+        dtype=np.bool_,
+    )
+    c2s_coords_in = np.array([[0, 0, 1, 2], [0, 3, 0, 1], [1, 1, 1, 0]], dtype=np.int32)
+    c2s_feats_in = rng.standard_normal((3, 16)).astype(np.float32)
+    up_coords, up_feats = _channel_to_spatial(
+        mx.array(c2s_coords_in, dtype=mx.int32),
+        mx.array(c2s_feats_in, dtype=mx.float32),
+        mx.array(subdiv_np),
+    )
+
+    expected_coords = []
+    expected_feats = []
+    for src_idx in range(c2s_coords_in.shape[0]):
+        b, z, y, x = (int(v) for v in c2s_coords_in[src_idx])
+        for child_idx in range(8):
+            if subdiv_np[src_idx, child_idx]:
+                expected_coords.append(
+                    [b, z * 2 + (child_idx % 2), y * 2 + ((child_idx // 2) % 2), x * 2 + ((child_idx // 4) % 2)]
+                )
+                expected_feats.append(c2s_feats_in[src_idx, child_idx * 2 : (child_idx + 1) * 2])
+
+    assert np.array_equal(np.asarray(up_coords), np.asarray(expected_coords, dtype=np.int32))
+    np.testing.assert_allclose(np.asarray(up_feats), np.asarray(expected_feats, dtype=np.float32), atol=0.0, rtol=0.0)
+
+
+def test_decoder_reuses_cached_sparse_conv_map_within_each_level(tmp_path, monkeypatch):
+    import mlx_spatial.trellis2_decode as decode_mod
+
+    config = StructuredLatentDecoderConfig(
+        name="FlexiDualGridVaeDecoder",
+        latent_channels=4,
+        model_channels=(8, 8),
+        num_blocks=(2, 2),
+        block_type=("SparseConvNeXtBlock3d", "SparseConvNeXtBlock3d"),
+        up_block_type=("SparseResBlockC2S3d",),
+        use_fp16=False,
+        out_channels=7,
+        resolution=64,
+        pred_subdiv=True,
+    )
+    tensors = {
+        "from_latent.weight": mx.ones((8, 4), dtype=mx.float32) * 0.25,
+        "from_latent.bias": mx.zeros((8,), dtype=mx.float32),
+        "output_layer.weight": mx.ones((7, 8), dtype=mx.float32) * 0.1,
+        "output_layer.bias": mx.zeros((7,), dtype=mx.float32),
+    }
+    for level_index, block_count in enumerate(config.num_blocks):
+        channels = config.model_channels[level_index]
+        for block_index in range(block_count):
+            prefix = f"blocks.{level_index}.{block_index}"
+            tensors.update(
+                {
+                    f"{prefix}.conv.weight": mx.ones((channels, 3, 3, 3, channels), dtype=mx.float32) * 0.01,
+                    f"{prefix}.conv.bias": mx.zeros((channels,), dtype=mx.float32),
+                    f"{prefix}.norm.weight": mx.ones((channels,), dtype=mx.float32),
+                    f"{prefix}.norm.bias": mx.zeros((channels,), dtype=mx.float32),
+                    f"{prefix}.mlp.0.weight": mx.zeros((channels * 4, channels), dtype=mx.float32),
+                    f"{prefix}.mlp.0.bias": mx.zeros((channels * 4,), dtype=mx.float32),
+                    f"{prefix}.mlp.2.weight": mx.zeros((channels, channels * 4), dtype=mx.float32),
+                    f"{prefix}.mlp.2.bias": mx.zeros((channels,), dtype=mx.float32),
+                }
+            )
+    tensors.update(
+        {
+            "blocks.0.2.norm1.weight": mx.ones((8,), dtype=mx.float32),
+            "blocks.0.2.norm1.bias": mx.zeros((8,), dtype=mx.float32),
+            "blocks.0.2.conv1.weight": mx.ones((64, 3, 3, 3, 8), dtype=mx.float32) * 0.01,
+            "blocks.0.2.conv1.bias": mx.zeros((64,), dtype=mx.float32),
+            "blocks.0.2.conv2.weight": mx.ones((8, 3, 3, 3, 8), dtype=mx.float32) * 0.01,
+            "blocks.0.2.conv2.bias": mx.zeros((8,), dtype=mx.float32),
+            "blocks.0.2.to_subdiv.weight": mx.zeros((8, 8), dtype=mx.float32),
+            "blocks.0.2.to_subdiv.bias": mx.array([1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0], dtype=mx.float32),
+        }
+    )
+    checkpoint = tmp_path / "cached_decoder.safetensors"
+    save_file(tensors, checkpoint)
+
+    calls = 0
+    original = decode_mod.sparse_conv_map_vectorized
+
+    def counting_map(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(decode_mod, "sparse_conv_map_vectorized", counting_map)
+
+    coords = mx.array([[0, 0, 0, 0], [0, 0, 0, 1]], dtype=mx.int32)
+    feats = mx.ones((2, 4), dtype=mx.float32)
+    result = run_shape_decoder_to_fields(checkpoint, config, coords, feats)
+
+    assert result.coordinates.shape == (4, 4)
+    assert result.fields.shape == (4, 7)
+    # 6 sparse convs across 2 levels (level 0: 2 ConvNeXt + C2S conv1; level 1: C2S conv2 + 2 ConvNeXt)
+    # must compute the neighbor map only once per level.
+    assert calls == 2
+
+
+def test_run_shape_decoder_to_fields_guards_runaway_final_zero_block_level(tmp_path):
+    config = StructuredLatentDecoderConfig(
+        name="FlexiDualGridVaeDecoder",
+        latent_channels=32,
+        model_channels=(8,),
+        num_blocks=(0,),
+        block_type=("SparseConvNeXtBlock3d",),
+        up_block_type=(),
+        use_fp16=False,
+        out_channels=7,
+        resolution=256,
+        pred_subdiv=True,
+    )
+    checkpoint = tmp_path / "decoder.safetensors"
+    save_file(
+        {
+            "from_latent.weight": mx.ones((8, 32), dtype=mx.float32),
+            "from_latent.bias": mx.zeros((8,), dtype=mx.float32),
+            "output_layer.weight": mx.zeros((7, 8), dtype=mx.float32),
+            "output_layer.bias": mx.zeros((7,), dtype=mx.float32),
+        },
+        checkpoint,
+    )
+    coords = mx.array([[0, index, 0, 0] for index in range(17)], dtype=mx.int32)
+    feats = mx.zeros((17, 32), dtype=mx.float32)
+
+    with pytest.raises(ValueError, match="above limit 16"):
+        run_shape_decoder_to_fields(checkpoint, config, coords, feats, decoder_token_limit=2)

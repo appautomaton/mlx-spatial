@@ -1,6 +1,7 @@
 #include "inpaint.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -303,9 +304,23 @@ class TeleaInpainter {
     grad_t(i, j, gtx, gty);
 
     const size_t channels = static_cast<size_t>(c_);
-    std::vector<double> ia(channels, 0.0);
-    std::vector<double> jx(channels, 0.0);
-    std::vector<double> jy(channels, 0.0);
+    std::array<double, 4> ia_stack{};
+    std::array<double, 4> jx_stack{};
+    std::array<double, 4> jy_stack{};
+    std::vector<double> ia_heap;
+    std::vector<double> jx_heap;
+    std::vector<double> jy_heap;
+    double *ia = ia_stack.data();
+    double *jx = jx_stack.data();
+    double *jy = jy_stack.data();
+    if (channels > ia_stack.size()) {
+      ia_heap.assign(channels, 0.0);
+      jx_heap.assign(channels, 0.0);
+      jy_heap.assign(channels, 0.0);
+      ia = ia_heap.data();
+      jx = jx_heap.data();
+      jy = jy_heap.data();
+    }
     double weight_sum = 1.0e-20;  // OpenCV seeds s with a tiny epsilon
     int contributors = 0;
     const int r = radius_;
@@ -398,9 +413,15 @@ nb::object telea_inpaint(nb::object image, nb::object mask, int radius) {
   const size_t cols = static_cast<size_t>(img.width);
   const size_t channels = static_cast<size_t>(img.channels);
 
-  TeleaInpainter inpainter(std::move(img), msk, radius);
-  inpainter.run();
-  std::vector<uint8_t> out = std::move(inpainter.image().data);
+  std::vector<uint8_t> out;
+  {
+    nb::gil_scoped_release release;
+    TeleaInpainter inpainter(std::move(img), msk, radius);
+    msk.data.clear();
+    std::vector<uint8_t>().swap(msk.data);
+    inpainter.run();
+    out = std::move(inpainter.image().data);
+  }
 
   if (out_ndim == 2) {
     return mesh_common::make_uint8_array(std::move(out), rows, cols);

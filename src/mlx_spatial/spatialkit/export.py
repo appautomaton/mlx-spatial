@@ -32,7 +32,7 @@ from .contracts import (
     validate_decoded_ovoxel,
 )
 from .glb import NativeGlbArtifact, textured_glb_payload, write_textured_glb
-from .glb_compare import compare_textured_glbs, inspect_glb
+from .glb_compare import compare_textured_glbs, inspect_glb_in_memory
 from .mesh import (
     NativeMesh,
     clean_mesh,
@@ -1060,6 +1060,7 @@ def _export_decoded_ovoxel_glb_monitored(
         )
     diagnostics["quality"] = quality
 
+    uv_stats_backend = str(uv_mesh.stats.get("backend"))
     gltf_uv_mesh = NativeUvMesh(
         vertices=vertices_to_gltf_y_up(
             uv_mesh.vertices,
@@ -1069,6 +1070,8 @@ def _export_decoded_ovoxel_glb_monitored(
         uvs=uv_mesh.uvs,
         stats=uv_mesh.stats,
     )
+    del uv_mesh
+    baked_stats = dict(baked.stats)
     glb = _timed_stage(
         diagnostics,
         "write_glb",
@@ -1088,11 +1091,11 @@ def _export_decoded_ovoxel_glb_monitored(
                 "target_faces": resolved_target_faces,
                 "quality_preset": resolved_quality_preset,
                 "uv_backend": resolved_uv_backend,
-                "uv_stats_backend": str(uv_mesh.stats.get("backend")),
+                "uv_stats_backend": uv_stats_backend,
                 "chart_angle_degrees": resolved_chart_angle_degrees,
-                "bake_backend": str(baked.stats.get("backend")),
-                "coverage_ratio": float(baked.stats.get("coverage_ratio", 0.0)),
-                "raw_coverage_ratio": float(baked.stats.get("raw_coverage_ratio", 0.0)),
+                "bake_backend": str(baked_stats.get("backend")),
+                "coverage_ratio": float(baked_stats.get("coverage_ratio", 0.0)),
+                "raw_coverage_ratio": float(baked_stats.get("raw_coverage_ratio", 0.0)),
                 "simplifier_backend": quality["simplifier_backend"],
                 "simplifier_quality_tier": quality["simplifier_quality_tier"],
                 "production_quality_ready": bool(quality["production_quality_ready"]),
@@ -1103,12 +1106,18 @@ def _export_decoded_ovoxel_glb_monitored(
         memory_monitor=memory_monitor,
     )
     diagnostics["stages"]["write_glb"]["artifact"] = glb.metadata
-    glb_inspection = inspect_glb(glb.path)
+    glb_inspection = inspect_glb_in_memory(
+        glb.path,
+        base_color_rgba=baked.base_color_rgba,
+        metallic_roughness=baked.metallic_roughness,
+        glb_bytes=glb.bytes_written,
+    )
     diagnostics["stages"]["write_glb"]["inspection"] = glb_inspection
     quality["glb_viewer_compatibility"] = _glb_viewer_compatibility_summary(glb_inspection)
     diagnostics["quality"] = quality
+    del gltf_uv_mesh, baked
+    gc.collect()
     sample("after_write_glb")
-    del gltf_uv_mesh
 
     if reference is not None:
         reference_glb = _reference_glb_path(reference)
@@ -1126,7 +1135,7 @@ def _export_decoded_ovoxel_glb_monitored(
             diagnostics["visual_comparison"] = _visual_comparison_summary(
                 visual_report,
                 quality.get("upstream_export_settings"),
-                texture_stats=baked.stats,
+                texture_stats=baked_stats,
                 export_metrics=post_metrics,
             )
             quality["rendered_visual_ready"] = bool(diagnostics["visual_comparison"]["rendered_visual_ready"])

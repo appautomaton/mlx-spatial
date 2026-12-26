@@ -157,7 +157,11 @@ def build_in_memory_decoded_ovoxel(
     shape_metadata: dict[str, Any] | None = None,
     texture_metadata: dict[str, Any] | None = None,
 ) -> "DecodedOVoxelInputs":
-    """Build a validated in-memory SpatialKit O-Voxel input bundle without disk I/O."""
+    """Build a validated in-memory SpatialKit O-Voxel input bundle without disk I/O.
+
+    ``shape_subdivisions`` is optional metadata only and is omitted by default
+    because SpatialKit does not consume shape subdivisions in memory.
+    """
 
     shape_coords_np, shape_fields_np, _, normalized_shape_metadata = _prepare_decoded_ovoxel_shape(
         shape_coordinates,

@@ -1,6 +1,13 @@
 import mlx.core as mx
+import numpy as np
 
-from mlx_spatial.sparse_conv import kernel_offsets, sparse_conv_map, sparse_conv_map_vectorized
+from mlx_spatial.sparse_conv import (
+    kernel_offsets,
+    sparse_conv_map,
+    sparse_conv_map_vectorized,
+    weighted_sparse_conv,
+    weighted_sparse_conv_chunked,
+)
 
 
 def test_kernel_offsets_uses_lexicographic_order_and_includes_center():
@@ -125,3 +132,35 @@ def test_sparse_conv_map_rejects_invalid_inputs():
         pass
     else:
         raise AssertionError("even kernel size should be rejected")
+
+
+def test_weighted_sparse_conv_chunked_int32_matches_reference():
+    coordinates = mx.array(
+        [
+            [0, 0, 0],
+            [0, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1],
+            [1, 2, 1],
+        ],
+        dtype=mx.int32,
+    )
+    map_rows = sparse_conv_map_vectorized(coordinates, (3, 3, 3), row_chunk_size=2)
+    assert map_rows.dtype == mx.int32
+
+    rng = np.random.default_rng(11)
+    source = mx.array(rng.standard_normal((5, 4)).astype(np.float32))
+    weights = mx.array(rng.standard_normal((27, 4, 6)).astype(np.float32))
+
+    expected = weighted_sparse_conv(source, map_rows, weights, target_count=5)
+    actual = weighted_sparse_conv_chunked(source, map_rows, weights, target_count=5, row_chunk_size=3)
+
+    np.testing.assert_allclose(np.array(actual), np.array(expected), rtol=1e-5, atol=1e-5)
+
+    bad_rows = mx.array([[5, 0, 0]], dtype=mx.int32)
+    try:
+        weighted_sparse_conv_chunked(source, bad_rows, weights, target_count=5)
+    except ValueError as error:
+        assert "target_index" in str(error)
+    else:
+        raise AssertionError("out-of-bounds target_index should be rejected")

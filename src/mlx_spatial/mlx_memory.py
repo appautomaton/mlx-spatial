@@ -65,22 +65,36 @@ def should_persist_decoded_ovoxel_artifacts(
     *,
     min_in_memory_bytes: int = IN_MEMORY_OVOXEL_MIN_MEMORY_BYTES,
 ) -> bool:
-    """Decide whether staged O-Voxel pipelines should persist intermediate NPZ files.
+    """Decide whether staged O-Voxel pipelines should persist decoded NPZ files.
 
-    Explicit boolean overrides always win. In automatic mode (`save_decoded=None`),
-    machines with more than 64 GiB of unified memory keep decoded O-Voxel buffers in
-    RAM to avoid SSD write amplification, while machines at or below 64 GiB (or with
-    unknown memory capacity) spill to disk before handing off to SpatialKit.
+    Automatic spilling is disabled across all unified-memory tiers to avoid
+    SSD write amplification. Decoded O-Voxel NPZ files are only written when
+    explicitly requested via ``save_decoded=True``. ``min_in_memory_bytes`` is
+    retained for API compatibility and still validated as non-negative.
     """
 
     if min_in_memory_bytes < 0:
         raise ValueError(f"min_in_memory_bytes must be non-negative, got {min_in_memory_bytes}")
     if save_decoded is not None:
         return bool(save_decoded)
-    total_bytes = mlx_total_memory_bytes()
-    if total_bytes is None:
-        return True
-    return total_bytes <= min_in_memory_bytes
+    return False
+
+
+def set_mlx_cache_limit(limit_bytes: int) -> int | None:
+    """Set the MLX Metal buffer cache limit in bytes when the runtime supports it."""
+
+    if isinstance(limit_bytes, bool) or int(limit_bytes) < 0:
+        raise ValueError(f"limit_bytes must be a non-negative integer, got {limit_bytes}")
+    setter = getattr(mx, "set_cache_limit", None)
+    if setter is None:
+        metal = getattr(mx, "metal", None)
+        setter = getattr(metal, "set_cache_limit", None) if metal is not None else None
+    if setter is None:
+        return None
+    previous = setter(int(limit_bytes))
+    if isinstance(previous, bool) or not isinstance(previous, (int, float)):
+        return None
+    return int(previous)
 
 
 def reset_mlx_peak_memory() -> None:
@@ -136,5 +150,6 @@ __all__ = [
     "mlx_memory_snapshot",
     "mlx_total_memory_bytes",
     "reset_mlx_peak_memory",
+    "set_mlx_cache_limit",
     "should_persist_decoded_ovoxel_artifacts",
 ]

@@ -13,10 +13,11 @@ Input:
 
 Output:
     A textured GLB, SpatialKit diagnostics, artifact manifest, and trace.json.
-    On Macs with more than 64 GiB of unified memory, decoded O-Voxel buffers pass
-    directly in memory to SpatialKit without writing intermediate .npz files.
-    Pass --save-decoded (or run on a Mac at or below 64 GiB) to persist stage
-    NPZ files and decoded/shape_decoder_fields.npz + decoded/texture_decoder_pbr.npz.
+    Decoded O-Voxel buffers pass directly in memory to SpatialKit without writing
+    intermediate .npz files across all unified-memory tiers.
+    Pass --save-decoded to persist decoded/shape_decoder_fields.npz and
+    decoded/texture_decoder_pbr.npz, and pass --save-intermediates to also persist
+    the 6 write-only debug stage NPZ files.
 
 Recommended settings:
     Default root weights/pixal3d, pipeline-type 1024_cascade for Apple Silicon,
@@ -153,7 +154,13 @@ def main(argv: list[str] | None = None) -> int:
         "--save-decoded",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="persist intermediate and decoded O-Voxel NPZ files on disk (default: auto, in-memory above 64 GiB unified memory)",
+        help="persist decoded O-Voxel NPZ files on disk (default: in-memory, no NPZ writes)",
+    )
+    parser.add_argument(
+        "--save-intermediates",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="persist write-only Pixal3D debug stage NPZ files; default: disabled",
     )
     args = parser.parse_args(argv)
 
@@ -203,6 +210,10 @@ def main(argv: list[str] | None = None) -> int:
         cli_args.append("--save-decoded")
     elif args.save_decoded is False:
         cli_args.append("--no-save-decoded")
+    if args.save_intermediates is True:
+        cli_args.append("--save-intermediates")
+    elif args.save_intermediates is False:
+        cli_args.append("--no-save-intermediates")
     return pixal3d_main(cli_args)
 
 

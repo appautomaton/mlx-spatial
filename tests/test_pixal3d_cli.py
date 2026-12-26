@@ -72,7 +72,7 @@ def test_pixal3d_cli_generate_forwards_save_decoded_flags(tmp_path, monkeypatch,
             self.root = root
 
         def generate(self, image, **kwargs):
-            seen.append(kwargs["save_decoded"])
+            seen.append((kwargs["save_decoded"], kwargs["save_intermediates"]))
             from types import SimpleNamespace
 
             return SimpleNamespace(
@@ -105,8 +105,16 @@ def test_pixal3d_cli_generate_forwards_save_decoded_flags(tmp_path, monkeypatch,
     assert pixal3d_main(base) == 0
     assert pixal3d_main([*base, "--save-decoded"]) == 0
     assert pixal3d_main([*base, "--no-save-decoded"]) == 0
+    assert pixal3d_main([*base, "--save-intermediates"]) == 0
+    assert pixal3d_main([*base, "--save-decoded", "--no-save-intermediates"]) == 0
     capsys.readouterr()
-    assert seen == [None, True, False]
+    assert seen == [
+        (None, False),
+        (True, False),
+        (False, False),
+        (None, True),
+        (True, False),
+    ]
 
 
 def test_pixal3d_generate_script_forwards_save_decoded_flags(tmp_path, monkeypatch):
@@ -126,6 +134,11 @@ def test_pixal3d_generate_script_forwards_save_decoded_flags(tmp_path, monkeypat
     assert module.main(base) == 0
     assert module.main([*base, "--save-decoded"]) == 0
     assert module.main([*base, "--no-save-decoded"]) == 0
+    assert module.main([*base, "--save-intermediates"]) == 0
+    assert module.main([*base, "--no-save-intermediates"]) == 0
     assert "--save-decoded" not in captured[0] and "--no-save-decoded" not in captured[0]
+    assert "--save-intermediates" not in captured[0] and "--no-save-intermediates" not in captured[0]
     assert "--save-decoded" in captured[1]
     assert "--no-save-decoded" in captured[2]
+    assert "--save-intermediates" in captured[3]
+    assert "--no-save-intermediates" in captured[4]

@@ -174,7 +174,9 @@ def run_naf_image_encoder(
         raise ValueError("NAF image downscale-before-encode path is not implemented for this target size")
 
     encoded = _run_naf_encoder_branch(image, tensors, "encoder", config=config)
+    mx.eval(encoded)
     semantic = _run_naf_encoder_branch(image, tensors, "sem_encoder", config=config)
+    mx.eval(semantic)
     features = mx.concatenate((encoded, semantic), axis=1)
     features = _adaptive_avg_pool2d_nchw(features, target)
     return _apply_naf_rope(features, tensors["image_encoder.rope.periods"], config=config)
@@ -188,7 +190,7 @@ def project_naf_features_at_points(
     image_resolution: int,
     output_size: int | tuple[int, int],
     tensors: Mapping[str, mx.array],
-    chunk_size: int = 8192,
+    chunk_size: int = 1024,
     config: NafRuntimeConfig = NafRuntimeConfig(),
 ) -> NafProjectedFeatures:
     """Return NAF-upsampled features sampled at Pixal3D image coordinates."""
@@ -216,6 +218,11 @@ def project_naf_features_at_points(
         raise ValueError(f"NAF target size {target} must be divisible by LR feature grid {(lr_h, lr_w)}")
     query_map = run_naf_image_encoder(image_bchw, tensors, output_size=target, config=config)
     key_map = _adaptive_avg_pool2d_nchw(query_map, (lr_h, lr_w))
+    query_bhwc = mx.transpose(query_map, (0, 2, 3, 1))
+    key_bhwc = mx.transpose(key_map, (0, 2, 3, 1))
+    value_bhwc = mx.transpose(lr_features_bchw.astype(mx.float32), (0, 2, 3, 1))
+    del query_map, key_map
+    mx.eval(query_bhwc, key_bhwc, value_bhwc)
     points = image_points.astype(mx.float32)
     sampled_chunks: list[mx.array] = []
     point_count = int(points.shape[1])
@@ -223,9 +230,9 @@ def project_naf_features_at_points(
         stop = min(start + int(chunk_size), point_count)
         sampled_chunks.append(
             _sample_naf_output_chunk(
-                query_map,
-                key_map,
-                lr_features_bchw.astype(mx.float32),
+                query_bhwc,
+                key_bhwc,
+                value_bhwc,
                 points[:, start:stop, :],
                 image_resolution=image_resolution,
                 target_size=target,
@@ -270,9 +277,9 @@ def _run_naf_encoder_branch(
 
 
 def _sample_naf_output_chunk(
-    query_map: mx.array,
-    key_map: mx.array,
-    value_map: mx.array,
+    query_bhwc: mx.array,
+    key_bhwc: mx.array,
+    value_bhwc: mx.array,
     image_points: mx.array,
     *,
     image_resolution: int,
@@ -291,21 +298,27 @@ def _sample_naf_output_chunk(
     wx = source_x - x0.astype(source_x.dtype)
     wy = source_y - y0.astype(source_y.dtype)
 
-    v00 = _naf_output_at_integer_pixels(query_map, key_map, value_map, y0[0], x0[0], config=config)
-    v01 = _naf_output_at_integer_pixels(query_map, key_map, value_map, y0[0], x1[0], config=config)
-    v10 = _naf_output_at_integer_pixels(query_map, key_map, value_map, y1[0], x0[0], config=config)
-    v11 = _naf_output_at_integer_pixels(query_map, key_map, value_map, y1[0], x1[0], config=config)
+    v00 = _naf_output_at_integer_pixels(query_bhwc, key_bhwc, value_bhwc, y0[0], x0[0], config=config)
+    mx.eval(v00)
+    v01 = _naf_output_at_integer_pixels(query_bhwc, key_bhwc, value_bhwc, y0[0], x1[0], config=config)
+    mx.eval(v01)
+    v10 = _naf_output_at_integer_pixels(query_bhwc, key_bhwc, value_bhwc, y1[0], x0[0], config=config)
+    mx.eval(v10)
+    v11 = _naf_output_at_integer_pixels(query_bhwc, key_bhwc, value_bhwc, y1[0], x1[0], config=config)
+    mx.eval(v11)
     wx = wx[0, :, None]
     wy = wy[0, :, None]
     top = v00 * (1.0 - wx) + v01 * wx
     bottom = v10 * (1.0 - wx) + v11 * wx
-    return (top * (1.0 - wy) + bottom * wy)[None, :, :]
+    blended = (top * (1.0 - wy) + bottom * wy)[None, :, :]
+    mx.eval(blended)
+    return blended
 
 
 def _naf_output_at_integer_pixels(
-    query_map: mx.array,
-    key_map: mx.array,
-    value_map: mx.array,
+    query_bhwc: mx.array,
+    key_bhwc: mx.array,
+    value_bhwc: mx.array,
     y: mx.array,
     x: mx.array,
     *,
@@ -314,17 +327,14 @@ def _naf_output_at_integer_pixels(
     heads = int(config.heads_attn)
     kernel = int(config.kernel_size)
     radius = kernel // 2
-    _, query_channels, target_h, target_w = (int(dim) for dim in query_map.shape)
-    _, value_channels, lr_h, lr_w = (int(dim) for dim in value_map.shape)
+    _, target_h, target_w, query_channels = (int(dim) for dim in query_bhwc.shape)
+    _, lr_h, lr_w, value_channels = (int(dim) for dim in value_bhwc.shape)
     query_head_dim = query_channels // heads
     value_head_dim = value_channels // heads
     dilation_h = target_h // lr_h
     dilation_w = target_w // lr_w
 
-    query_bhwc = mx.transpose(query_map, (0, 2, 3, 1))
     query = query_bhwc[0, y, x, :].reshape(-1, heads, query_head_dim)
-    key_bhwc = mx.transpose(key_map, (0, 2, 3, 1))
-    value_bhwc = mx.transpose(value_map, (0, 2, 3, 1))
 
     key_neighbors: list[mx.array] = []
     value_neighbors: list[mx.array] = []

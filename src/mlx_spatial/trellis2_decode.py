@@ -555,7 +555,7 @@ def run_shape_decoder_to_fields(
     coordinates: mx.array,
     features: mx.array,
     *,
-    decoder_token_limit: int = 12_000_000,
+    decoder_token_limit: int = 1_000_000,
 ) -> ShapeDecoderResult:
     """Run the full shape decoder and return 7-channel FlexiDualGrid fields."""
 
@@ -632,7 +632,7 @@ def run_texture_decoder_to_representation(
     features: mx.array,
     *,
     guide_subdivisions: tuple[mx.array, ...],
-    decoder_token_limit: int = 12_000_000,
+    decoder_token_limit: int = 1_000_000,
     decode_resolution: int | None = None,
     shape_decoder_coordinates: mx.array | None = None,
 ) -> TextureDecoderResult:
@@ -758,45 +758,51 @@ def run_shape_decoder_upsample_coordinates(
     mx.eval(current_features)
     subdivisions: list[mx.array] = []
     completed_upsamples = 0
-    for level_index in range(len(config.num_blocks)):
-        if level_index == upsample_times:
-            return ShapeDecoderUpsampleResult(
-                coordinates=current_coordinates,
-                subdivisions=tuple(subdivisions),
-                input_coordinate_shape=coordinate_shape,
-                output_coordinate_shape=tuple(int(dim) for dim in current_coordinates.shape),
-                completed_upsamples=completed_upsamples,
-            )
-        token_count = int(current_coordinates.shape[0])
-        if token_count > decoder_token_limit:
-            raise ValueError(
-                f"shape decoder upsample stopped before level {level_index}: token_count={token_count} "
-                f"exceeds decoder_token_limit={decoder_token_limit}"
-            )
-        for block_index in range(config.num_blocks[level_index]):
-            current_features = _sparse_convnext_block_forward(
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] = {}
+    try:
+        for level_index in range(len(config.num_blocks)):
+            if level_index == upsample_times:
+                return ShapeDecoderUpsampleResult(
+                    coordinates=current_coordinates,
+                    subdivisions=tuple(subdivisions),
+                    input_coordinate_shape=coordinate_shape,
+                    output_coordinate_shape=tuple(int(dim) for dim in current_coordinates.shape),
+                    completed_upsamples=completed_upsamples,
+                )
+            token_count = int(current_coordinates.shape[0])
+            if token_count > decoder_token_limit:
+                raise ValueError(
+                    f"shape decoder upsample stopped before level {level_index}: token_count={token_count} "
+                    f"exceeds decoder_token_limit={decoder_token_limit}"
+                )
+            for block_index in range(config.num_blocks[level_index]):
+                current_features = _sparse_convnext_block_forward(
+                    current_coordinates,
+                    current_features,
+                    tensors,
+                    prefix=f"blocks.{level_index}.{block_index}",
+                    conv_map_cache=conv_map_cache,
+                )
+                mx.eval(current_features)
+            if level_index >= len(config.num_blocks) - 1:
+                break
+            if config.up_block_type[level_index] != "SparseResBlockC2S3d":
+                raise ValueError(f"shape decoder upsample stopped at unsupported up-block {config.up_block_type[level_index]}")
+            current_coordinates, current_features, subdiv_logits = _sparse_c2s_upblock_forward(
                 current_coordinates,
                 current_features,
                 tensors,
-                prefix=f"blocks.{level_index}.{block_index}",
+                prefix=f"blocks.{level_index}.{config.num_blocks[level_index]}",
+                in_channels=config.model_channels[level_index],
+                out_channels=config.model_channels[level_index + 1],
+                pred_subdiv=True,
+                conv_map_cache=conv_map_cache,
             )
-            mx.eval(current_features)
-        if level_index >= len(config.num_blocks) - 1:
-            break
-        if config.up_block_type[level_index] != "SparseResBlockC2S3d":
-            raise ValueError(f"shape decoder upsample stopped at unsupported up-block {config.up_block_type[level_index]}")
-        current_coordinates, current_features, subdiv_logits = _sparse_c2s_upblock_forward(
-            current_coordinates,
-            current_features,
-            tensors,
-            prefix=f"blocks.{level_index}.{config.num_blocks[level_index]}",
-            in_channels=config.model_channels[level_index],
-            out_channels=config.model_channels[level_index + 1],
-            pred_subdiv=True,
-        )
-        mx.eval(current_coordinates, current_features, subdiv_logits)
-        subdivisions.append(subdiv_logits)
-        completed_upsamples += 1
+            mx.eval(current_coordinates, current_features, subdiv_logits)
+            subdivisions.append(subdiv_logits)
+            completed_upsamples += 1
+    finally:
+        conv_map_cache.clear()
 
     raise ValueError(f"shape decoder ended before upsample_times={upsample_times}")
 
@@ -984,6 +990,22 @@ def _validate_flexi_dual_grid_encoder_inputs(
     return coordinate_shape, vertex_shape, intersected_shape
 
 
+@dataclass(frozen=True)
+class _S2CMapping:
+    down_coordinates: mx.array
+    parent_count: int
+    inverse: np.ndarray
+    child_indices: np.ndarray
+    token_count: int
+
+
+@dataclass(frozen=True)
+class _C2SMapping:
+    up_coordinates: mx.array
+    gather_indices: mx.array
+    token_count: int
+
+
 def _run_sparse_unet_encoder_reference(
     config: StructuredLatentEncoderConfig,
     coordinates: mx.array,
@@ -995,30 +1017,36 @@ def _run_sparse_unet_encoder_reference(
     completed_levels = 0
     first_downblock_coordinate_shape = None
     first_downblock_output_shape = None
-    for level_index, block_count in enumerate(config.num_blocks):
-        for block_index in range(block_count):
-            current_features = _sparse_convnext_block_forward(
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] = {}
+    try:
+        for level_index, block_count in enumerate(config.num_blocks):
+            for block_index in range(block_count):
+                current_features = _sparse_convnext_block_forward(
+                    current_coordinates,
+                    current_features,
+                    tensors,
+                    prefix=f"blocks.{level_index}.{block_index}",
+                    conv_map_cache=conv_map_cache,
+                )
+                mx.eval(current_features)
+            completed_levels = level_index + 1
+            if level_index >= len(config.num_blocks) - 1:
+                continue
+            current_coordinates, current_features = _sparse_s2c_downblock_forward(
                 current_coordinates,
                 current_features,
                 tensors,
-                prefix=f"blocks.{level_index}.{block_index}",
+                prefix=f"blocks.{level_index}.{block_count}",
+                in_channels=config.model_channels[level_index],
+                out_channels=config.model_channels[level_index + 1],
+                conv_map_cache=conv_map_cache,
             )
-            mx.eval(current_features)
-        completed_levels = level_index + 1
-        if level_index >= len(config.num_blocks) - 1:
-            continue
-        current_coordinates, current_features = _sparse_s2c_downblock_forward(
-            current_coordinates,
-            current_features,
-            tensors,
-            prefix=f"blocks.{level_index}.{block_count}",
-            in_channels=config.model_channels[level_index],
-            out_channels=config.model_channels[level_index + 1],
-        )
-        mx.eval(current_coordinates, current_features)
-        if level_index == 0:
-            first_downblock_coordinate_shape = tuple(int(dim) for dim in current_coordinates.shape)
-            first_downblock_output_shape = tuple(int(dim) for dim in current_features.shape)
+            mx.eval(current_coordinates, current_features)
+            if level_index == 0:
+                first_downblock_coordinate_shape = tuple(int(dim) for dim in current_coordinates.shape)
+                first_downblock_output_shape = tuple(int(dim) for dim in current_features.shape)
+    finally:
+        conv_map_cache.clear()
     return _StructuredLatentEncoderExecution(
         coordinates=current_coordinates,
         features=current_features,
@@ -1036,6 +1064,7 @@ def _sparse_s2c_downblock_forward(
     prefix: str,
     in_channels: int,
     out_channels: int,
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] | None = None,
 ) -> tuple[mx.array, mx.array]:
     if int(features.shape[1]) != in_channels:
         raise ValueError(f"S2C down-block expected {in_channels} input channels, got {int(features.shape[1])}")
@@ -1048,15 +1077,28 @@ def _sparse_s2c_downblock_forward(
         eps=1e-6,
     )
     hidden = _silu(normalized)
-    hidden = _sparse_conv3d_forward(coordinates, hidden, tensors, prefix=f"{prefix}.conv1")
-    down_coordinates, hidden = _spatial_to_channel(coordinates, hidden)
-    skip_coordinates, skip_features = _spatial_to_channel(coordinates, features.astype(mx.float32))
-    if tuple(down_coordinates.tolist()) != tuple(skip_coordinates.tolist()):
-        raise ValueError("S2C down-block skip coordinates do not match hidden coordinates")
+    hidden = _sparse_conv3d_forward(
+        coordinates,
+        hidden,
+        tensors,
+        prefix=f"{prefix}.conv1",
+        conv_map_cache=conv_map_cache,
+    )
+    s2c_mapping = _build_s2c_mapping(coordinates)
+    down_coordinates = s2c_mapping.down_coordinates
+    hidden = _apply_s2c_mapping(hidden, s2c_mapping)
+    skip_features = _apply_s2c_mapping(features.astype(mx.float32), s2c_mapping)
 
     hidden = _layer_norm_no_affine(hidden, eps=1e-6)
     hidden = _silu(hidden)
-    hidden = _sparse_conv3d_forward(down_coordinates, hidden, tensors, prefix=f"{prefix}.conv2")
+    mx.eval(hidden)
+    hidden = _sparse_conv3d_forward(
+        down_coordinates,
+        hidden,
+        tensors,
+        prefix=f"{prefix}.conv2",
+        conv_map_cache=conv_map_cache,
+    )
 
     skip_width = int(skip_features.shape[1])
     if skip_width % out_channels != 0:
@@ -1065,32 +1107,56 @@ def _sparse_s2c_downblock_forward(
     return down_coordinates, hidden + skip_features
 
 
-def _spatial_to_channel(coordinates: mx.array, features: mx.array) -> tuple[mx.array, mx.array]:
+def _build_s2c_mapping(coordinates: mx.array) -> _S2CMapping:
     coordinate_shape = tuple(int(dim) for dim in coordinates.shape)
-    feature_shape = tuple(int(dim) for dim in features.shape)
     if coordinate_shape[1:] != (4,) or len(coordinate_shape) != 2:
         raise ValueError(f"S2C coordinates must have shape (num_tokens, 4), got {coordinate_shape}")
-    if len(feature_shape) != 2 or feature_shape[0] != coordinate_shape[0]:
-        raise ValueError(f"S2C features must have shape ({coordinate_shape[0]}, channels), got {feature_shape}")
-
-    coords_np = np.array(coordinates.tolist(), dtype=np.int32)
+    if coordinate_shape[0] == 0:
+        return _S2CMapping(
+            down_coordinates=mx.zeros((0, 4), dtype=mx.int32),
+            parent_count=0,
+            inverse=np.zeros((0,), dtype=np.int64),
+            child_indices=np.zeros((0,), dtype=np.int32),
+            token_count=0,
+        )
+    mx.eval(coordinates)
+    coords_np = np.asarray(coordinates).astype(np.int32, copy=False)
     parent_np = coords_np.copy()
     parent_np[:, 1:] //= 2
     child_indices = (
         (coords_np[:, 1] % 2)
         + 2 * (coords_np[:, 2] % 2)
         + 4 * (coords_np[:, 3] % 2)
-    ).astype(np.int64)
-    parent_keys = sorted({tuple(int(value) for value in row) for row in parent_np.tolist()})
-    parent_index = {key: index for index, key in enumerate(parent_keys)}
-    output = np.zeros((len(parent_keys), feature_shape[1] * 8), dtype=np.float32)
-    source_features = np.array(features.tolist(), dtype=np.float32)
-    for row_index, parent in enumerate(parent_np.tolist()):
-        key = tuple(int(value) for value in parent)
-        child = int(child_indices[row_index])
-        start = child * feature_shape[1]
-        output[parent_index[key], start : start + feature_shape[1]] = source_features[row_index]
-    return mx.array(np.asarray(parent_keys, dtype=np.int32), dtype=mx.int32), mx.array(output, dtype=features.dtype)
+    ).astype(np.int32)
+    unique_parents, inverse = np.unique(parent_np, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse, dtype=np.int64).reshape(-1)
+    return _S2CMapping(
+        down_coordinates=mx.array(np.ascontiguousarray(unique_parents, dtype=np.int32), dtype=mx.int32),
+        parent_count=int(unique_parents.shape[0]),
+        inverse=inverse,
+        child_indices=child_indices,
+        token_count=coordinate_shape[0],
+    )
+
+
+def _apply_s2c_mapping(features: mx.array, mapping: _S2CMapping) -> mx.array:
+    feature_shape = tuple(int(dim) for dim in features.shape)
+    if len(feature_shape) != 2 or feature_shape[0] != mapping.token_count:
+        raise ValueError(f"S2C features must have shape ({mapping.token_count}, channels), got {feature_shape}")
+    channels = feature_shape[1]
+    if mapping.token_count == 0:
+        return mx.zeros((0, channels * 8), dtype=features.dtype)
+    source_mx = features.astype(mx.float32) if features.dtype == mx.bfloat16 else features
+    mx.eval(source_mx)
+    source_np = np.asarray(source_mx, dtype=np.float32)
+    output = np.zeros((mapping.parent_count, 8, channels), dtype=np.float32)
+    output[mapping.inverse, mapping.child_indices] = source_np
+    return mx.array(output.reshape(mapping.parent_count, channels * 8), dtype=features.dtype)
+
+
+def _spatial_to_channel(coordinates: mx.array, features: mx.array) -> tuple[mx.array, mx.array]:
+    mapping = _build_s2c_mapping(coordinates)
+    return mapping.down_coordinates, _apply_s2c_mapping(features, mapping)
 
 
 def _run_sparse_unet_decoder_reference(
@@ -1113,84 +1179,91 @@ def _run_sparse_unet_decoder_reference(
     completed_levels = 0
     subdivisions: list[mx.array] = []
     reference_stop = None
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] = {}
 
-    for level_index in range(len(config.num_blocks)):
-        token_count = int(current_coordinates.shape[0])
-        final_zero_block_level = level_index == len(config.num_blocks) - 1 and config.num_blocks[level_index] == 0
-        if token_count > reference_token_limit and not final_zero_block_level:
-            reference_stop = (
-                f"decoder reference stopped before level {level_index} for {token_count} tokens "
-                f"above limit {reference_token_limit}"
-            )
-            break
+    try:
+        for level_index in range(len(config.num_blocks)):
+            token_count = int(current_coordinates.shape[0])
+            final_zero_block_level = level_index == len(config.num_blocks) - 1 and config.num_blocks[level_index] == 0
+            effective_limit = reference_token_limit * 8 if final_zero_block_level else reference_token_limit
+            if token_count > effective_limit:
+                reference_stop = (
+                    f"decoder reference stopped before level {level_index} for {token_count} tokens "
+                    f"above limit {effective_limit}"
+                )
+                break
 
-        for block_index in range(config.num_blocks[level_index]):
-            current_features = _sparse_convnext_block_forward(
+            for block_index in range(config.num_blocks[level_index]):
+                current_features = _sparse_convnext_block_forward(
+                    current_coordinates,
+                    current_features,
+                    tensors,
+                    prefix=f"blocks.{level_index}.{block_index}",
+                    conv_map_cache=conv_map_cache,
+                )
+                mx.eval(current_features)
+                if level_index == 0:
+                    if block_index == 0:
+                        convnext0_shape = tuple(int(dim) for dim in current_features.shape)
+                    level0_completed_blocks += 1
+
+            if level_index == 0:
+                level0_shape = tuple(int(dim) for dim in current_features.shape)
+            completed_levels = level_index + 1
+
+            if level_index >= len(config.num_blocks) - 1:
+                continue
+            if config.up_block_type[level_index] != "SparseResBlockC2S3d":
+                reference_stop = f"decoder reference stopped at unsupported up-block {config.up_block_type[level_index]}"
+                break
+
+            guide_subdivision = None
+            if not config.pred_subdiv:
+                if guide_subdivisions is None or level_index >= len(guide_subdivisions):
+                    reference_stop = f"decoder reference stopped before level {level_index} C2S because guide subdivision is unavailable"
+                    break
+                guide_subdivision = guide_subdivisions[level_index]
+                guide_shape = tuple(int(dim) for dim in guide_subdivision.shape)
+                expected_guide_shape = (token_count, 8)
+                if guide_shape != expected_guide_shape:
+                    raise ValueError(
+                        f"guide_subdivisions[{level_index}] must have shape {expected_guide_shape} for current decoder tokens, "
+                        f"got {guide_shape}"
+                    )
+
+            next_coordinates, next_features, subdiv_logits = _sparse_c2s_upblock_forward(
                 current_coordinates,
                 current_features,
                 tensors,
-                prefix=f"blocks.{level_index}.{block_index}",
+                prefix=f"blocks.{level_index}.{config.num_blocks[level_index]}",
+                in_channels=config.model_channels[level_index],
+                out_channels=config.model_channels[level_index + 1],
+                pred_subdiv=bool(config.pred_subdiv),
+                guide_subdivision=guide_subdivision,
+                conv_map_cache=conv_map_cache,
             )
-            mx.eval(current_features)
+            mx.eval(next_coordinates, next_features, subdiv_logits)
+            if config.pred_subdiv:
+                subdivisions.append(subdiv_logits)
             if level_index == 0:
-                if block_index == 0:
-                    convnext0_shape = tuple(int(dim) for dim in current_features.shape)
-                level0_completed_blocks += 1
-
-        if level_index == 0:
-            level0_shape = tuple(int(dim) for dim in current_features.shape)
-        completed_levels = level_index + 1
-
-        if level_index >= len(config.num_blocks) - 1:
-            continue
-        if config.up_block_type[level_index] != "SparseResBlockC2S3d":
-            reference_stop = f"decoder reference stopped at unsupported up-block {config.up_block_type[level_index]}"
-            break
-
-        guide_subdivision = None
-        if not config.pred_subdiv:
-            if guide_subdivisions is None or level_index >= len(guide_subdivisions):
-                reference_stop = f"decoder reference stopped before level {level_index} C2S because guide subdivision is unavailable"
-                break
-            guide_subdivision = guide_subdivisions[level_index]
-            guide_shape = tuple(int(dim) for dim in guide_subdivision.shape)
-            expected_guide_shape = (token_count, 8)
-            if guide_shape != expected_guide_shape:
-                raise ValueError(
-                    f"guide_subdivisions[{level_index}] must have shape {expected_guide_shape} for current decoder tokens, "
-                    f"got {guide_shape}"
-                )
-
-        next_coordinates, next_features, subdiv_logits = _sparse_c2s_upblock_forward(
-            current_coordinates,
-            current_features,
-            tensors,
-            prefix=f"blocks.{level_index}.{config.num_blocks[level_index]}",
-            in_channels=config.model_channels[level_index],
-            out_channels=config.model_channels[level_index + 1],
-            pred_subdiv=bool(config.pred_subdiv),
-            guide_subdivision=guide_subdivision,
-        )
-        mx.eval(next_coordinates, next_features, subdiv_logits)
-        if config.pred_subdiv:
-            subdivisions.append(subdiv_logits)
-        if level_index == 0:
-            first_upblock_coordinate_shape = tuple(int(dim) for dim in next_coordinates.shape)
-            first_upblock_shape = tuple(int(dim) for dim in next_features.shape)
-            first_upblock_subdivision_shape = tuple(int(dim) for dim in subdiv_logits.shape)
-        current_coordinates = next_coordinates
-        current_features = next_features
+                first_upblock_coordinate_shape = tuple(int(dim) for dim in next_coordinates.shape)
+                first_upblock_shape = tuple(int(dim) for dim in next_features.shape)
+                first_upblock_subdivision_shape = tuple(int(dim) for dim in subdiv_logits.shape)
+            current_coordinates = next_coordinates
+            current_features = next_features
+    finally:
+        conv_map_cache.clear()
 
     decoder_output_coordinates = None
     decoder_output_features = None
     decoder_output_coordinate_shape = None
     decoder_output_shape = None
     if reference_stop is None and completed_levels == len(config.num_blocks):
-        current_features = _layer_norm_no_affine(current_features.astype(mx.float32), eps=1e-5)
-        current_features = _linear_chunked(
+        current_features = _output_layer_chunked(
             current_features,
-            tensors["output_layer.weight"].astype(mx.float32),
-            tensors["output_layer.bias"].astype(mx.float32),
+            tensors["output_layer.weight"],
+            tensors["output_layer.bias"],
+            eps=1e-5,
         )
         mx.eval(current_features)
         decoder_output_coordinates = current_coordinates
@@ -1215,21 +1288,38 @@ def _run_sparse_unet_decoder_reference(
     )
 
 
+def _cached_sparse_conv_map(
+    coordinates: mx.array,
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] | None,
+) -> mx.array:
+    key = id(coordinates)
+    if conv_map_cache is not None and key in conv_map_cache:
+        cached_coordinates, cached_map = conv_map_cache[key]
+        if cached_coordinates is coordinates:
+            return cached_map
+    spatial_coordinates = coordinates[:, 1:]
+    spatial_shape = _spatial_shape_from_coordinates(spatial_coordinates)
+    map_rows = sparse_conv_map_vectorized(spatial_coordinates.astype(mx.int32), spatial_shape, kernel_size=(3, 3, 3))
+    if conv_map_cache is not None:
+        conv_map_cache.clear()
+        conv_map_cache[key] = (coordinates, map_rows)
+    return map_rows
+
+
 def _sparse_convnext_block_forward(
     coordinates: mx.array,
     features: mx.array,
     tensors: dict[str, mx.array],
     *,
     prefix: str,
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] | None = None,
 ) -> mx.array:
-    spatial_coordinates = coordinates[:, 1:]
-    spatial_shape = _spatial_shape_from_coordinates(spatial_coordinates)
     conv_weight = tensors[f"{prefix}.conv.weight"].astype(mx.float32)
     kernel_weights = mx.reshape(
         mx.contiguous(mx.transpose(conv_weight, (1, 2, 3, 4, 0))),
         (27, int(conv_weight.shape[-1]), int(conv_weight.shape[0])),
     )
-    map_rows = sparse_conv_map_vectorized(spatial_coordinates.astype(mx.int32), spatial_shape, kernel_size=(3, 3, 3))
+    map_rows = _cached_sparse_conv_map(coordinates, conv_map_cache)
     conv = weighted_sparse_conv_chunked(features.astype(mx.float32), map_rows, kernel_weights, target_count=int(features.shape[0]))
     conv = conv + tensors[f"{prefix}.conv.bias"].astype(mx.float32)
     normalized = _layer_norm(
@@ -1262,6 +1352,7 @@ def _sparse_c2s_upblock_forward(
     out_channels: int,
     pred_subdiv: bool,
     guide_subdivision: mx.array | None = None,
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] | None = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     if not pred_subdiv and guide_subdivision is None:
         raise ValueError("C2S up-block without pred_subdiv requires guide_subdivision")
@@ -1288,15 +1379,28 @@ def _sparse_c2s_upblock_forward(
         eps=1e-6,
     )
     hidden = _silu(normalized)
-    hidden = _sparse_conv3d_forward(coordinates, hidden, tensors, prefix=f"{prefix}.conv1")
-    up_coordinates, hidden = _channel_to_spatial(coordinates, hidden, subdivision)
-    skip_coordinates, skip_features = _channel_to_spatial(coordinates, features.astype(mx.float32), subdivision)
-    if tuple(up_coordinates.tolist()) != tuple(skip_coordinates.tolist()):
-        raise ValueError("C2S up-block skip coordinates do not match hidden coordinates")
+    hidden = _sparse_conv3d_forward(
+        coordinates,
+        hidden,
+        tensors,
+        prefix=f"{prefix}.conv1",
+        conv_map_cache=conv_map_cache,
+    )
+    c2s_mapping = _build_c2s_mapping(coordinates, subdivision)
+    up_coordinates = c2s_mapping.up_coordinates
+    hidden = _apply_c2s_mapping(hidden, c2s_mapping)
+    skip_features = _apply_c2s_mapping(features.astype(mx.float32), c2s_mapping)
 
     hidden = _layer_norm_no_affine(hidden, eps=1e-6)
     hidden = _silu(hidden)
-    hidden = _sparse_conv3d_forward(up_coordinates, hidden, tensors, prefix=f"{prefix}.conv2")
+    mx.eval(hidden)
+    hidden = _sparse_conv3d_forward(
+        up_coordinates,
+        hidden,
+        tensors,
+        prefix=f"{prefix}.conv2",
+        conv_map_cache=conv_map_cache,
+    )
 
     skip_width = int(skip_features.shape[1])
     if skip_width <= 0 or out_channels % skip_width != 0:
@@ -1311,17 +1415,58 @@ def _sparse_conv3d_forward(
     tensors: dict[str, mx.array],
     *,
     prefix: str,
+    conv_map_cache: dict[int, tuple[mx.array, mx.array]] | None = None,
 ) -> mx.array:
-    spatial_coordinates = coordinates[:, 1:]
-    spatial_shape = _spatial_shape_from_coordinates(spatial_coordinates)
     conv_weight = tensors[f"{prefix}.weight"].astype(mx.float32)
     kernel_weights = mx.reshape(
         mx.contiguous(mx.transpose(conv_weight, (1, 2, 3, 4, 0))),
         (27, int(conv_weight.shape[-1]), int(conv_weight.shape[0])),
     )
-    map_rows = sparse_conv_map_vectorized(spatial_coordinates.astype(mx.int32), spatial_shape, kernel_size=(3, 3, 3))
+    map_rows = _cached_sparse_conv_map(coordinates, conv_map_cache)
     conv = weighted_sparse_conv_chunked(features.astype(mx.float32), map_rows, kernel_weights, target_count=int(features.shape[0]))
     return conv + tensors[f"{prefix}.bias"].astype(mx.float32)
+
+
+def _build_c2s_mapping(coordinates: mx.array, subdivision: mx.array) -> _C2SMapping:
+    coordinate_shape = tuple(int(dim) for dim in coordinates.shape)
+    subdivision_shape = tuple(int(dim) for dim in subdivision.shape)
+    if len(coordinate_shape) != 2 or coordinate_shape[1] != 4:
+        raise ValueError(f"C2S coordinates must have shape (num_tokens, 4), got {coordinate_shape}")
+    if subdivision_shape != (coordinate_shape[0], 8):
+        raise ValueError(f"C2S subdivision must have shape ({coordinate_shape[0]}, 8), got {subdivision_shape}")
+
+    subdivision_mx = subdivision if subdivision.dtype == mx.bool_ else subdivision.astype(mx.bool_)
+    mx.eval(subdivision_mx, coordinates)
+    subdivision_np = np.asarray(subdivision_mx, dtype=np.bool_)
+    leaf_counts = subdivision_np.sum(axis=1, dtype=np.int64)
+    total_leaves = int(leaf_counts.sum())
+    if total_leaves <= 0:
+        raise ValueError("C2S subdivision must select at least one child voxel")
+    source_indices, child_indices = np.nonzero(subdivision_np)
+
+    coordinates_np = np.asarray(coordinates).astype(np.int32, copy=False)
+    up_coordinates_np = np.repeat(coordinates_np, leaf_counts, axis=0)
+    up_coordinates_np[:, 1:] *= 2
+    child_indices_i32 = child_indices.astype(np.int32, copy=False)
+    for axis in range(3):
+        up_coordinates_np[:, axis + 1] += (child_indices_i32 >> axis) & 1
+
+    gather_indices = mx.array(source_indices.astype(np.int32) * 8 + child_indices_i32, dtype=mx.int32)
+    return _C2SMapping(
+        up_coordinates=mx.array(up_coordinates_np, dtype=mx.int32),
+        gather_indices=gather_indices,
+        token_count=coordinate_shape[0],
+    )
+
+
+def _apply_c2s_mapping(features: mx.array, mapping: _C2SMapping) -> mx.array:
+    feature_shape = tuple(int(dim) for dim in features.shape)
+    if len(feature_shape) != 2 or feature_shape[0] != mapping.token_count:
+        raise ValueError(f"C2S features must have shape ({mapping.token_count}, channels), got {feature_shape}")
+    if feature_shape[1] % 8 != 0:
+        raise ValueError(f"C2S feature channels must be divisible by 8, got {feature_shape[1]}")
+    reshaped_features = mx.reshape(features, (feature_shape[0] * 8, feature_shape[1] // 8))
+    return reshaped_features[mapping.gather_indices]
 
 
 def _channel_to_spatial(
@@ -1331,32 +1476,40 @@ def _channel_to_spatial(
 ) -> tuple[mx.array, mx.array]:
     coordinate_shape = tuple(int(dim) for dim in coordinates.shape)
     feature_shape = tuple(int(dim) for dim in features.shape)
-    subdivision_shape = tuple(int(dim) for dim in subdivision.shape)
     if len(coordinate_shape) != 2 or coordinate_shape[1] != 4:
         raise ValueError(f"C2S coordinates must have shape (num_tokens, 4), got {coordinate_shape}")
     if len(feature_shape) != 2 or feature_shape[0] != coordinate_shape[0]:
         raise ValueError(f"C2S features must have shape ({coordinate_shape[0]}, channels), got {feature_shape}")
     if feature_shape[1] % 8 != 0:
         raise ValueError(f"C2S feature channels must be divisible by 8, got {feature_shape[1]}")
-    if subdivision_shape != (coordinate_shape[0], 8):
-        raise ValueError(f"C2S subdivision must have shape ({coordinate_shape[0]}, 8), got {subdivision_shape}")
+    mapping = _build_c2s_mapping(coordinates, subdivision)
+    return mapping.up_coordinates, _apply_c2s_mapping(features, mapping)
 
-    subdivision_np = np.array(subdivision.tolist(), dtype=np.bool_)
-    leaf_counts = subdivision_np.sum(axis=1).astype(np.int64)
-    total_leaves = int(leaf_counts.sum())
-    if total_leaves <= 0:
-        raise ValueError("C2S subdivision must select at least one child voxel")
-    source_indices, child_indices = np.nonzero(subdivision_np)
 
-    coordinates_np = np.array(coordinates.tolist(), dtype=np.int32)
-    up_coordinates_np = np.repeat(coordinates_np, leaf_counts, axis=0)
-    up_coordinates_np[:, 1:] *= 2
-    for axis in range(3):
-        up_coordinates_np[:, axis + 1] += (child_indices // (2**axis)) % 2
-
-    reshaped_features = mx.reshape(features, (feature_shape[0] * 8, feature_shape[1] // 8))
-    gather_indices = mx.array(source_indices * 8 + child_indices, dtype=mx.int32)
-    return mx.array(up_coordinates_np, dtype=mx.int32), reshaped_features[gather_indices]
+def _output_layer_chunked(
+    features: mx.array,
+    weight: Trellis2Weight,
+    bias: mx.array,
+    *,
+    eps: float = 1e-5,
+    token_chunk_size: int = 16384,
+) -> mx.array:
+    token_count = int(features.shape[0])
+    chunk_size = int(token_chunk_size)
+    if chunk_size <= 0:
+        raise ValueError("token_chunk_size must be positive")
+    weight_f32 = weight.astype(mx.float32) if isinstance(weight, mx.array) else weight
+    bias_f32 = bias.astype(mx.float32)
+    if token_count <= chunk_size:
+        normed = _layer_norm_no_affine(features.astype(mx.float32), eps=eps)
+        return _linear(normed, weight_f32, bias_f32)
+    chunks = []
+    for start in range(0, token_count, chunk_size):
+        normed = _layer_norm_no_affine(features[start : start + chunk_size].astype(mx.float32), eps=eps)
+        chunk = _linear(normed, weight_f32, bias_f32)
+        mx.eval(chunk)
+        chunks.append(chunk)
+    return mx.concatenate(chunks, axis=0)
 
 
 def _layer_norm_no_affine(features: mx.array, *, eps: float) -> mx.array:
@@ -1416,8 +1569,10 @@ def _spatial_shape_from_coordinates(coordinates: mx.array) -> tuple[int, int, in
         raise ValueError(f"spatial coordinates must have shape (num_tokens, 3), got {tuple(coordinates.shape)}")
     if int(coordinates.shape[0]) <= 0:
         raise ValueError("spatial coordinates must contain at least one token")
-    maxima = [int(value) for value in mx.max(coordinates.astype(mx.int32), axis=0).tolist()]
-    return tuple(value + 1 for value in maxima)
+    maxima_mx = mx.max(coordinates.astype(mx.int32), axis=0)
+    mx.eval(maxima_mx)
+    maxima = np.asarray(maxima_mx, dtype=np.int32)
+    return (int(maxima[0]) + 1, int(maxima[1]) + 1, int(maxima[2]) + 1)
 
 
 def _require_checkpoint_infos(

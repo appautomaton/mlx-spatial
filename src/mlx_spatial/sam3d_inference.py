@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 
 from .mlx_memory import clear_mlx_cache, mlx_memory_snapshot, reset_mlx_peak_memory
@@ -399,8 +400,11 @@ class Sam3dInferencePipeline:
                     max_attention_bytes=dino_memory["max_attention_bytes"],
                 ),
             )
+            _eval_mlx_arrays(ss_condition.tokens)
             metadata["ss_condition"] = dict(ss_condition.metadata)
             metadata["ss_condition"]["materialized_token_shape"] = tuple(int(value) for value in ss_condition.tokens.shape)
+            del ss_condition_tensors
+            _release_mlx_stage_memory(metadata, "after-ss-condition")
         except (KeyError, ValueError, OSError, TypeError) as error:
             blocker = Sam3dAssetBlocker(
                 stage="sparse-structure",
@@ -430,6 +434,9 @@ class Sam3dInferencePipeline:
                 steps=stage1_steps,
                 config=ss_flow_config,
             )
+            _eval_mlx_arrays(*ss_flow.latents.values())
+            del ss_condition, ss_generator_tensors
+            _release_mlx_stage_memory(metadata, "after-ss-generator")
             ss_decoder_config = read_sam3d_ss_decoder_config(_config_path_for_role(inspection, "ss_decoder"))
             ss_decoder_tensors = load_sam3d_ss_decoder_tensors(_checkpoint_path_for_role(inspection, "ss_decoder"))
             downsample_dist = int(inspection.config.raw.get("downsample_ss_dist", 1)) if inspection.config else 1
@@ -439,6 +446,8 @@ class Sam3dInferencePipeline:
                 ss_decoder_config,
                 prune_neighbor_axes_dist=downsample_dist,
             )
+            del ss_decoder_tensors
+            clear_mlx_cache()
             if ss_decoded.coords.shape[0] == 0:
                 raise ValueError("SS decoder produced zero occupied coordinates")
             pose = decode_sam3d_scale_shift_invariant_pose(
@@ -463,7 +472,7 @@ class Sam3dInferencePipeline:
                 "pose": pose.metadata,
             }
             _record_sam3d_quality_issues(metadata)
-            del ss_condition, ss_condition_tensors, ss_generator_tensors, ss_decoder_tensors, ss_flow
+            del ss_flow
             _release_mlx_stage_memory(metadata, "after-sparse-structure")
         except (KeyError, ValueError, OSError, TypeError) as error:
             blocker = Sam3dAssetBlocker(
@@ -491,8 +500,11 @@ class Sam3dInferencePipeline:
                     max_attention_bytes=dino_memory["max_attention_bytes"],
                 ),
             )
+            _eval_mlx_arrays(slat_condition.tokens)
             metadata["slat_condition"] = dict(slat_condition.metadata)
             metadata["slat_condition"]["materialized_token_shape"] = tuple(int(value) for value in slat_condition.tokens.shape)
+            del slat_condition_tensors, official
+            _release_mlx_stage_memory(metadata, "after-slat-condition")
             slat_generator_tensors = load_sam3d_slat_generator_tensors(slat_generator_path)
             slat_memory = _stage2_memory_config(memory_profile)
             resolved_slat_cfg_strength = (
@@ -530,6 +542,8 @@ class Sam3dInferencePipeline:
                 slat_mean=slat_mean,
                 slat_std=slat_std,
             )
+            _eval_mlx_arrays(slat.feats)
+            ss_coords_shape = tuple(int(value) for value in ss_decoded.coords.shape)
             completed.append("structured-latent")
             metadata["structured_latent"] = {
                 **slat.metadata,
@@ -538,7 +552,7 @@ class Sam3dInferencePipeline:
                 "token_count": int(slat.coords.shape[0]),
                 "feature_stats": _sam3d_array_stats(np.array(slat.feats, dtype=np.float32)),
             }
-            del slat_condition, slat_condition_tensors, slat_generator_tensors, ss_decoded, official
+            del slat_condition, slat_generator_tensors, ss_decoded
             _release_mlx_stage_memory(metadata, "after-structured-latent")
         except (KeyError, ValueError, OSError, TypeError) as error:
             blocker = Sam3dAssetBlocker(
@@ -549,7 +563,9 @@ class Sam3dInferencePipeline:
                     "required_checkpoint_role": "slat_generator",
                     "stage2_steps": int(stage2_steps),
                     "memory_profile": memory_profile,
-                    "coords_shape": tuple(int(value) for value in ss_decoded.coords.shape),
+                    "coords_shape": ss_coords_shape
+                    if "ss_coords_shape" in locals()
+                    else tuple(int(value) for value in ss_decoded.coords.shape),
                 },
             )
             return self._blocked(image_path, effective_mask_path, output, glb_output, completed, outputs, blocker, metadata)
@@ -567,12 +583,20 @@ class Sam3dInferencePipeline:
                 resolution=gs_decoder_config.resolution,
                 representation_config=gs_decoder_config.representation_config,
             )
+            raw_gaussian_shape = tuple(int(value) for value in raw_gaussian.shape)
             raw_gaussian_np = np.array(raw_gaussian, dtype=np.float32)
+            del gs_decoder_tensors, raw_gaussian
             gaussian_fields = decode_sam3d_gaussian_fields(
                 slat.coords,
                 raw_gaussian_np,
                 config=gaussian_config,
             )
+            raw_gaussian_stats = _sam3d_array_stats(raw_gaussian_np)
+            raw_gaussian_channel_stats = _sam3d_gaussian_network_channel_stats(
+                raw_gaussian_np,
+                gaussian_config.num_gaussians,
+            )
+            del raw_gaussian_np
             ply_stats = write_sam3d_gaussians_ply(
                 output,
                 xyz=gaussian_fields.xyz,
@@ -585,9 +609,9 @@ class Sam3dInferencePipeline:
             completed.extend(("gaussian-decoder", "ply-export"))
             outputs.append(Sam3dOutputArtifact(name="gaussians.ply", path=output, kind="gaussian-ply"))
             metadata["gaussian_decoder"] = {
-                "network_output_shape": tuple(int(value) for value in raw_gaussian.shape),
-                "network_output_stats": _sam3d_array_stats(raw_gaussian_np),
-                "network_channel_stats": _sam3d_gaussian_network_channel_stats(raw_gaussian_np, gaussian_config.num_gaussians),
+                "network_output_shape": raw_gaussian_shape,
+                "network_output_stats": raw_gaussian_stats,
+                "network_channel_stats": raw_gaussian_channel_stats,
                 "fields": gaussian_fields.metadata,
                 "xyz_stats": _sam3d_xyz_axis_stats(gaussian_fields.xyz),
                 "geometry_quality": _sam3d_gaussian_geometry_quality(gaussian_fields.xyz),
@@ -601,7 +625,8 @@ class Sam3dInferencePipeline:
                 "fields": ply_stats.fields,
             }
             _record_sam3d_quality_issues(metadata)
-            del gs_decoder_tensors, raw_gaussian
+            if glb_output is None or glb_texture == "none":
+                gaussian_fields = None
             _release_mlx_stage_memory(metadata, "after-ply-export")
         except (KeyError, ValueError, OSError, TypeError) as error:
             blocker = Sam3dAssetBlocker(
@@ -640,6 +665,9 @@ class Sam3dInferencePipeline:
                 mesh_decoder_tensors,
                 mesh_decoder_config,
             )
+            _eval_mlx_arrays(mesh_features.feats)
+            del mesh_decoder_tensors
+            clear_mlx_cache()
             mesh_memory = _mesh_memory_config(memory_profile)
             mesh_extraction_resolution = _mesh_extraction_resolution(mesh_decoder_config.resolution)
             mesh = extract_sam3d_mesh_from_features(
@@ -681,8 +709,10 @@ class Sam3dInferencePipeline:
                     metadata=metadata["mesh_decoder"],
                 )
                 return self._blocked(image_path, effective_mask_path, output, glb_output, completed, outputs, blocker, metadata)
+            slat_coords_shape = tuple(int(value) for value in slat.coords.shape)
+            slat_feature_shape = tuple(int(value) for value in slat.feats.shape)
             completed.append("mesh-decoder")
-            del mesh_decoder_tensors, mesh_features, slat
+            del mesh_features, slat
             _release_mlx_stage_memory(metadata, "after-mesh-decoder")
         except (KeyError, ValueError, OSError, TypeError) as error:
             blocker = Sam3dAssetBlocker(
@@ -691,8 +721,12 @@ class Sam3dInferencePipeline:
                 reason=str(error),
                 metadata={
                     "required_checkpoint_role": "slat_decoder_mesh",
-                    "slat_coords_shape": tuple(int(value) for value in slat.coords.shape),
-                    "slat_feature_shape": tuple(int(value) for value in slat.feats.shape),
+                    "slat_coords_shape": slat_coords_shape
+                    if "slat_coords_shape" in locals()
+                    else tuple(int(value) for value in slat.coords.shape),
+                    "slat_feature_shape": slat_feature_shape
+                    if "slat_feature_shape" in locals()
+                    else tuple(int(value) for value in slat.feats.shape),
                     "memory_profile": memory_profile,
                 },
             )
@@ -730,6 +764,7 @@ class Sam3dInferencePipeline:
                 }
             texture_metadata: dict[str, object]
             if glb_texture == "gaussian":
+                assert gaussian_fields is not None
                 baked_texture = bake_sam3d_gaussian_texture_for_glb(
                     postprocessed,
                     gaussian_xyz=gaussian_fields.xyz,
@@ -741,6 +776,7 @@ class Sam3dInferencePipeline:
                     texel_chunk_size=int(glb_texel_chunk_size),
                     uv_face_guard=int(glb_uv_face_guard),
                 )
+                gaussian_fields = None
                 glb_stats = write_sam3d_textured_glb(glb_output, baked_texture)
                 texture_metadata = _dataclass_to_plain_dict(baked_texture.stats)
                 texture_metadata["base_color_shape"] = tuple(int(value) for value in baked_texture.base_color_rgba.shape)
@@ -1052,6 +1088,12 @@ def _mesh_memory_config(memory_profile: str) -> dict[str, int]:
 
 def _mesh_extraction_resolution(mesh_decoder_resolution: int) -> int:
     return int(mesh_decoder_resolution) * 4
+
+
+def _eval_mlx_arrays(*values: object) -> None:
+    arrays = [value for value in values if isinstance(value, mx.array)]
+    if arrays:
+        mx.eval(*arrays)
 
 
 def _record_mlx_memory(metadata: dict[str, object], label: str) -> None:

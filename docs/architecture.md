@@ -35,14 +35,13 @@ multicore code. CUDA implementations are architecture references only and are
 never runtime dependencies on Apple Silicon.
 
 Pixal3D and TRELLIS.2 produce the same decoded shape/PBR contract, free
-model-stage memory, and call SpatialKit as their only textured GLB exporter. On
-Macs with more than 64 GiB of unified memory, they hand a validated in-memory
+model-stage memory, and call SpatialKit as their only textured GLB exporter. By
+default across all unified-memory tiers, they hand a validated in-memory
 `DecodedOVoxelInputs` bundle directly to SpatialKit so normal runs avoid
-intermediate `.npz` SSD writes. On Macs at or below 64 GiB (or when
-`--save-decoded` is passed), they spill `decoded/shape_decoder_fields.npz` and
-`decoded/texture_decoder_pbr.npz` to disk before freeing MLX memory. Export
-quality experiments still operate on saved decoded directories without rerunning
-inference.
+intermediate `.npz` SSD writes. When `--save-decoded` is explicitly passed, they
+write `decoded/shape_decoder_fields.npz` and `decoded/texture_decoder_pbr.npz`
+to disk before freeing MLX memory. Export quality experiments still operate on
+saved decoded directories without rerunning inference.
 
 ### Adding An O-Voxel Model
 
@@ -184,9 +183,10 @@ NAF weights, runs the 512 and 1024 shape SLat probes, upsamples guarded HR
 coordinates through the shared shape decoder helper, runs the 1024 texture SLat
 probe, runs shared shape/texture decoder execution, reuses shared mesh
 extraction and texture baking, records cascade stage plans, and writes a
-Pixal3D-labeled textured GLB (keeping decoded O-Voxel buffers in memory on Macs
-above 64 GiB, or persisting trace and intermediate NPZ artifacts at or below
-64 GiB or when `--save-decoded` is requested). The auto-camera path is MoGe-derived through the
+Pixal3D-labeled textured GLB (keeping decoded O-Voxel buffers in memory by
+default across all unified-memory tiers, persisting `decoded/*.npz` only when
+`--save-decoded` is requested, and persisting debug stage `.npz` files only
+when `--save-intermediates` is requested). The auto-camera path is MoGe-derived through the
 available converted runtime and does not claim exact upstream MoGe v2 parity.
 
 Main modules:
@@ -229,7 +229,7 @@ Main modules:
 - `vggt_omega_heads.py`: streaming `CameraHead` and pure NHWC `float32` DPT `DenseHead` (`frames_chunk_size=2` default).
 - `vggt_omega_geometry.py`: quaternion/matrix conversion, 9D pose decoding, SE(3) inversion, depth unprojection, confidence masking, and COLMAP intrinsics remapping.
 - `vggt_omega_stitch.py`: overlapping sliding-window planner, log-weighted Umeyama + Huber/Tukey IRLS `Sim(3)` solver, 2-tier camera fallback, and exact window transform/midpoint handoff.
-- `vggt_omega_export.py`: `cameras.json`, `scene.npz`, `trace.json`, shared single-pass point selection, and binary colored `.ply` point-cloud writers.
+- `vggt_omega_export.py`: `cameras.json`, `trace.json`, optional compressed `scene.npz` (`--export-npz`), shared single-pass point selection, and binary colored `.ply` point-cloud writers.
 - `vggt_omega_scene_glb.py`: zero-dependency glTF 2.0 Scene `.glb` exporter combining linear-RGB colored point clouds with 3D Turbo-colored camera frustums.
 - `vggt_omega_colmap.py`: standard COLMAP sparse reconstruction exporter (`colmap/sparse/0/{cameras.txt,images.txt,points3D.txt,points3D.ply}`) for 3DGS and NeRF toolchains.
 - `vggt_omega_inference.py`: staged pipeline orchestration, optional `staged_unload` memory release, trace snapshots, and artifact export.
