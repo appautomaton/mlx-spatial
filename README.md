@@ -27,8 +27,8 @@ mlx-spatial is an [App Automaton](https://appautomaton.com) project. The `appaut
 | **HY-WorldMirror 2.0** | scene reconstruction | scene image or frames | camera, depth, normals, point-cloud PLY | ✅ Stable |
 | **LiTo** | image → 3D Gaussian splat | object-centric RGB/RGBA | 3DGS PLY | ✅ Stable |
 | **MapAnything** | multi-view scene bundle | related scene views | scene `.npz` (depth, cameras, world points) | ✅ Stable |
-| **Pixal3D** | projection-conditioned image → 3D | object-centric RGB/RGBA | trace + NPZ artifacts, textured GLB | 🚧 In development |
-| **VGGT-Omega** | multi-view camera, depth & point cloud | multi-view scene frames | `cameras.json`, `scene.npz`, colored `.ply`, `trace.json` | ✅ Stable |
+| **Pixal3D** | projection-conditioned image → 3D | object-centric RGB/RGBA | textured GLB, `trace.json` (opt-in NPZ) | 🚧 In development |
+| **VGGT-Omega** | multi-view camera, depth & point cloud | multi-view scene frames | `cameras.json`, `points.ply`, `scene.glb`, `trace.json` (+ opt-in `scene.npz` / COLMAP) | ✅ Stable |
 
 **Status:** ✅ Stable = checkpoint-backed, release-ready path · 🚧 In development = checkpoint-backed but not yet release-ready; API and defaults may change.
 
@@ -221,7 +221,7 @@ uv run python scripts/pixal3d/generate.py vendors/Pixal3D/assets/images/0_img.pn
   --pipeline-type 1024_cascade
 ```
 
-Output begins with `trace.json` and `sparse_projection.npz`, then adds staged NPZ artifacts (`sparse_structure.npz`, shape/texture SLat bundles, decoder fields) and finally `model.glb` as each stage's checkpoint assets are mapped. See [docs/pixal3d.md](docs/pixal3d.md) for the current stage boundary and the `--shape-upsample-token-limit` / `--shape-decoder-token-limit` / `--texture-decoder-token-limit` flags.
+Output: `model.glb`, `trace.json`, and SpatialKit diagnostics (`diagnostics.json`, `artifact-manifest.json`). Decoded O-Voxel buffers are handed off in memory to SpatialKit by default across all unified-memory tiers; pass `--save-decoded` to persist decoded NPZ files and `--save-intermediates` to persist write-only debug stage NPZs. See [docs/pixal3d.md](docs/pixal3d.md) for the current stage boundary and the `--shape-upsample-token-limit` / `--shape-decoder-token-limit` / `--texture-decoder-token-limit` flags.
 
 ## Repository layout
 

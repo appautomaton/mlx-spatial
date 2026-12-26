@@ -116,8 +116,9 @@ Defaults:
 ### Pixal3D
 
 Pixal3D is still in development. With Pixal3D, DINOv3, converted MoGe, and
-converted NAF assets present, the MLX path can run through staged NPZ artifacts
-to `model.glb`:
+converted NAF assets present, the MLX path passes decoded O-Voxel buffers
+directly in memory to SpatialKit to produce `model.glb` (`--save-decoded` and
+`--save-intermediates` are opt-in):
 
 ```bash
 uv run python scripts/pixal3d/generate.py \
